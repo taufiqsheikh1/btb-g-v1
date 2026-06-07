@@ -31,7 +31,6 @@ btb-g-v1/
 ├── gemini_screen.py     # AI-powered analysis using Google Gemini API
 ├── order.py             # Order placement and execution logic
 ├── pm.py                # Position Manager - autonomous risk management engine
-├── ptt.py               # Position tracking and PTT (partial take-profit) logic
 └── .gitignore           # Git ignore patterns
 ```
 
@@ -169,16 +168,6 @@ MAX_TOTAL_ALLOCATION_USD = 25.0        # Total risk cap per position
 ```bash
 python3 pm.py  # Runs once per execution
 ```
-
----
-
-### **ptt.py** - Position Tracking & PTT
-Manages position-level tracking and partial take-profit coordination.
-
-**Functions:**
-- Tracks open position metrics
-- Calculates partial TP levels
-- Coordinates with order management system
 
 ---
 
