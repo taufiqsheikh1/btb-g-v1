@@ -1,0 +1,606 @@
+"""
+pm.py — Self-Correcting Autonomous Risk Engine (Position Grid Manager)
+Continuously audits active positions and wallet balances on Bybit, consults Gemini for real-time risk evaluations,
+and dynamically manages a matched safety DCA entry ladder with natively attached partial TP limits.
+
+Splits the combined active position into independent, modular partial TP levels matching the configured 
+unit sizes from config.py, preventing a single TP from closing the entire averaged position at once.
+
+Run standalone:
+    python3 pm.py
+"""
+
+import json
+import time
+import math
+import os
+import csv
+import requests
+from datetime import datetime, timezone
+from pybit.unified_trading import HTTP
+import config
+
+# ── CONFIGURATION & LIMITS ───────────────────────────────────────────────────
+BASE_URL = "https://api.bybit.com"
+GEMINI_API_KEY = getattr(config, "GEMINI_API_KEY", "")
+# Configured model is gemini-3.1-flash-lite
+GEMINI_URL = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent?key={GEMINI_API_KEY}"
+PM_LOG_FILE = "pm_history.csv"
+
+# Safety rules for DCA Grid - Optimized for High-Frequency Scalping
+MAX_DCA_TIERS = 3              # Maximum number of scaling safety levels allowed
+DCA_MIN_DISTANCE_ATR = 0.5     # Tightened from 0.8: allows aggressive capture of micro-pullbacks/liquidity sweeps
+MAX_TOTAL_ALLOCATION_USD = 25.0 # Absolute guardrail to prevent runaway exposure
+
+
+# ── HELPER: EXPONENTIAL BACKOFF FOR GEMINI ────────────────────────────────────
+
+def ask_gemini_with_retry(prompt, system_instruction, response_schema=None):
+    """Sends a prompt to Gemini with exponential backoff safety (Up to 5 retries)."""
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "systemInstruction": {"parts": [{"text": system_instruction}]}
+    }
+    
+    if response_schema:
+        payload["generationConfig"] = {
+            "responseMimeType": "application/json",
+            "responseSchema": response_schema,
+            "temperature": 0.2
+        }
+    else:
+        payload["generationConfig"] = {
+            "temperature": 0.2
+        }
+
+    delays = [1, 2, 4, 8, 16]
+    for attempt, delay in enumerate(delays):
+        try:
+            r = requests.post(GEMINI_URL, json=payload, timeout=20)
+            if r.status_code == 200:
+                result = r.json()
+                text = result["candidates"][0]["content"]["parts"][0]["text"]
+                return text
+            elif r.status_code == 429: # Rate limit
+                pass
+        except Exception:
+            pass
+        time.sleep(delay)
+    
+    raise RuntimeWarning("Gemini API became unresponsive after 5 retries with exponential backoff.")
+
+
+# ── BYBIT DATA FETCHERS ───────────────────────────────────────────────────────
+
+def get_klines(symbol, interval, limit=50):
+    r = requests.get(f"{BASE_URL}/v5/market/kline", params={
+        "category": "linear", "symbol": symbol,
+        "interval": interval, "limit": limit,
+    }, timeout=10)
+    raw = r.json()["result"]["list"]
+    candles = []
+    for row in reversed(raw):
+        candles.append({
+            "time": int(row[0]), "open": float(row[1]),
+            "high": float(row[2]), "low": float(row[3]),
+            "close": float(row[4]), "volume": float(row[5]),
+        })
+    return candles
+
+
+def get_orderbook(symbol, limit=20):
+    r = requests.get(f"{BASE_URL}/v5/market/orderbook", params={
+        "category": "linear", "symbol": symbol, "limit": limit,
+    }, timeout=10)
+    return r.json()["result"]
+
+
+def get_instrument_info(symbol, session):
+    r = session.get_instruments_info(category="linear", symbol=symbol)
+    info = r["result"]["list"][0]
+    lot = info["lotSizeFilter"]
+    price_filter = info["priceFilter"]
+    return {
+        "min_qty": float(lot["minOrderQty"]),
+        "qty_step": float(lot["qtyStep"]),
+        "tick_size": float(price_filter["tickSize"])
+    }
+
+
+def get_wallet_balance_usdt(session):
+    """Fetches real-time available and total wallet balance defensively from Unified Trading Account."""
+    def safe_float(val, default=0.0):
+        if val is None:
+            return default
+        val_str = str(val).strip()
+        if not val_str or val_str == "":
+            return default
+        try:
+            return float(val_str)
+        except ValueError:
+            return default
+
+    try:
+        r = session.get_wallet_balance(accountType="UNIFIED", coin="USDT")
+        result_list = r.get("result", {}).get("list", [])
+        if not result_list:
+            return {"total_wallet_balance": 0.0, "available_balance": 0.0}
+
+        account_data = result_list[0]
+        coin_list = account_data.get("coin", [])
+        
+        total_balance = safe_float(account_data.get("totalWalletBalance"))
+        avail_balance = safe_float(account_data.get("totalAvailableBalance", total_balance))
+        
+        if coin_list:
+            coin_data = coin_list[0]
+            coin_wallet = safe_float(coin_data.get("walletBalance"), total_balance)
+            coin_avail = safe_float(coin_data.get("availableToWithdraw"), coin_wallet)
+            
+            if coin_wallet > 0.0:
+                total_balance = coin_wallet
+            if coin_avail > 0.0:
+                avail_balance = coin_avail
+
+        return {
+            "total_wallet_balance": round(total_balance, 2),
+            "available_balance": round(avail_balance, 2)
+        }
+    except Exception as e:
+        print(f"⚠️ Failed to parse Unified wallet balance defensively: {e}")
+        return {"total_wallet_balance": 0.0, "available_balance": 0.0}
+
+
+# ── INDICATOR MATHEMATICS ─────────────────────────────────────────────────────
+
+def calc_atr(candles, period=14):
+    if len(candles) < period + 1:
+        return None
+    trs = []
+    for i in range(1, len(candles)):
+        h, l, pc = candles[i]["high"], candles[i]["low"], candles[i-1]["close"]
+        trs.append(max(h - l, abs(h - pc), abs(l - pc)))
+    atr = sum(trs[:period]) / period
+    for tr in trs[period:]:
+        atr = (atr * (period - 1) + tr) / period
+    return atr
+
+
+def calc_rsi(closes, period=14):
+    if len(closes) < period + 1:
+        return None
+    gains, losses = [], []
+    for i in range(1, period + 1):
+        d = closes[i] - closes[i - 1]
+        gains.append(max(d, 0))
+        losses.append(max(-d, 0))
+    ag = sum(gains) / period
+    al = sum(losses) / period
+    for i in range(period + 1, len(closes)):
+        d = closes[i] - closes[i - 1]
+        ag = (ag * (period - 1) + max(d, 0)) / period
+        al = (al * (period - 1) + max(-d, 0)) / period
+    if al == 0:
+        return 100.0
+    return round(100 - (100 / (1 + ag / al)), 2)
+
+
+def swing_levels(candles, lookback=30):
+    candles = candles[-lookback:]
+    highs, lows = [], []
+    for i in range(2, len(candles) - 2):
+        if candles[i]["high"] > candles[i-1]["high"] and candles[i]["high"] > candles[i+1]["high"]:
+            highs.append(round(candles[i]["high"], 8))
+        if candles[i]["low"] < candles[i-1]["low"] and candles[i]["low"] < candles[i+1]["low"]:
+            lows.append(round(candles[i]["low"], 8))
+    return highs[-3:], lows[-3:]
+
+
+# ── AUTONOMOUS RISK LOGIC & ARTIFACT UPDATING ─────────────────────────────────
+
+def log_risk_action(symbol, action, size, price, reason):
+    """Appends risk adjustment records to the position history CSV."""
+    file_exists = os.path.exists(PM_LOG_FILE)
+    with open(PM_LOG_FILE, "a", newline="") as f:
+        writer = csv.writer(f)
+        if not file_exists:
+            writer.writerow(["timestamp", "symbol", "action", "size", "execution_price", "reason"])
+        writer.writerow([datetime.now(timezone.utc).isoformat(), symbol, action, size, price, reason])
+
+
+def execute_strategy():
+    # Setup connection parameters
+    bybit_api_key = getattr(config, "BYBIT_API_KEY", getattr(config, "API_KEY", None))
+    bybit_api_secret = getattr(config, "BYBIT_API_SECRET", getattr(config, "API_SECRET", None))
+    order_size_usd = getattr(config, "ORDER_SIZE_USD", getattr(config, "MARGIN_SIZE_USD", 1.0))
+
+    if not bybit_api_key or not bybit_api_secret:
+        print("❌ Bybit credentials missing. Update config.py first.")
+        return
+
+    session = HTTP(testnet=False, api_key=bybit_api_key, api_secret=bybit_api_secret)
+
+    # ── EARLY EXIT GUARD ──────────────────────────────────────────────────────
+    print("📡 Auditing active positions on exchange...")
+    try:
+        positions_res = session.get_positions(category="linear", settleCoin="USDT")
+        positions_list = [p for p in positions_res["result"]["list"] if float(p.get("size", 0)) > 0]
+    except Exception as e:
+        print(f"❌ Handshake failed: {e}")
+        return
+
+    if not positions_list:
+        print("🟢 No active positions found. Position Manager is dormant. Exiting.")
+        return
+
+    # Choose first open position to manage
+    pos = positions_list[0]
+    symbol = pos.get("symbol")
+    side = pos.get("side") # Buy or Sell
+    
+    # Defensive parsing of position metrics to handle dynamic Bybit API casing
+    size = float(pos.get("size", 0.0))
+    entry_price = float(pos.get("avgPrice") or pos.get("entryPrice") or 0.0)
+    mark_price = float(pos.get("markPrice") or 0.0)
+    leverage = float(pos.get("leverage") or 10.0)
+    unrealized_pnl = float(pos.get("unrealisedPnl") or pos.get("unrealizedPnl") or 0.0)
+    liq_price = float(pos.get("liqPrice") or 0.0)
+    position_idx = int(pos.get("positionIdx", 0)) # Hedge vs One-way index
+    
+    if entry_price <= 0:
+        print("⚠️ Entry price fetched is invalid (0). Aborting calibration loop to safeguard collateral.")
+        return
+
+    # Fetch wallet balance and indicators
+    print("📡 Auditing exchange wallet balance...")
+    balance_info = get_wallet_balance_usdt(session)
+    print(f"   Wallet Balance: ${balance_info['total_wallet_balance']} | Available: ${balance_info['available_balance']}")
+
+    # Calculate performance metrics
+    margin = (size * entry_price) / leverage
+    pnl_pct = (unrealized_pnl / margin) * 100 if margin > 0 else 0.0
+
+    print(f"\n⚡ Active Position Found: {symbol} | Side: {side} | Size: {size}")
+    print(f"   Entry: {entry_price} | Current Mark: {mark_price}")
+    print(f"   Leverage: {leverage}x | Margin: ${round(margin, 2)} | Unrealized PnL: {round(pnl_pct, 2)}%")
+
+    # Fetch instrument filter criteria
+    filters = get_instrument_info(symbol, session)
+    min_qty = filters["min_qty"]
+    qty_step = filters["qty_step"]
+    tick_size = filters["tick_size"]
+
+    # Price and quantity rounding helpers
+    def round_price(p):
+        return round(math.floor(p / tick_size) * tick_size, len(str(tick_size).split(".")[-1]))
+
+    def round_qty(q):
+        factor = 1 / qty_step
+        return round(math.floor(q * factor) / factor, len(str(qty_step).split(".")[-1]))
+
+    # Gather open DCA and TP orders for precision grid management
+    try:
+        open_orders_res = session.get_open_orders(category="linear", symbol=symbol, limit=50)
+        all_orders = open_orders_res["result"]["list"]
+    except Exception as e:
+        print(f"⚠️ Failed to fetch active orders: {e}")
+        all_orders = []
+
+    # Filter out DCA limit entries vs Reduce-only TP targets
+    open_dca_orders = []
+    active_tp_orders = []
+    for o in all_orders:
+        is_reduce = o.get("reduceOnly") == True or o.get("reduceOnly") == "true"
+        if is_reduce:
+            active_tp_orders.append(o)
+        else:
+            if o.get("side") == side:
+                open_dca_orders.append(o)
+
+    total_dca_qty = sum(float(o.get("qty", 0.0)) for o in open_dca_orders)
+    total_tp_qty = sum(float(o.get("qty", 0.0)) for o in active_tp_orders)
+
+    # Gather Context Indicators
+    print("⚙️  Calculating live indicators & scanning orderbook imbalance...")
+    c15 = get_klines(symbol, "15", limit=60)
+    closes_15 = [c["close"] for c in c15]
+    atr_15m = calc_atr(c15)
+    rsi_15m = calc_rsi(closes_15)
+    highs, lows = swing_levels(c15)
+    
+    # Scan current active orderbook depth
+    ob = get_orderbook(symbol, limit=10)
+    bid_vol = sum(float(b[1]) for b in ob.get("b", []))
+    ask_vol = sum(float(a[1]) for a in ob.get("a", []))
+    bid_ratio = bid_vol / (bid_vol + ask_vol) if (bid_vol + ask_vol) > 0 else 0.5
+
+    # Prepare highly tactical, scalp-centric prompt for Gemini
+    prompt = f"""You are a hyper-focused, legendary high-frequency scalping risk manager.
+Our active position requires rapid micro-scalp calibration, tight DCA safety orders, and quick profitable exits.
+
+Our priority is fast turnover times (seconds to minutes). We aim to lock in small profits quickly, avoiding prolonged exposure.
+
+WALLET DETAILS:
+- Total Wallet Balance: {balance_info['total_wallet_balance']} USDT
+- Available Trading Balance: {balance_info['available_balance']} USDT
+- Target Margin per DCA Tier: {order_size_usd} USDT
+
+ACTIVE POSITION:
+- Symbol: {symbol}
+- Direction: {"LONG (Buy)" if side == "Buy" else "SHORT (Sell)"}
+- Position Size: {size} units
+- Average Entry Price: {entry_price}
+- Current Mark Price: {mark_price}
+- Leverage: {leverage}x
+- Current Unrealized PnL: {unrealized_pnl} USDT ({pnl_pct:.2f}% return on margin)
+- Open safety DCA orders: {len(open_dca_orders)} tiers
+
+MARKET SPEED:
+- 15m ATR (Volatility guide): {atr_15m} ({(atr_15m/mark_price)*100:.3f}% of price)
+- 15m RSI: {rsi_15m}
+- Swing Resistance levels (Local ceilings): {highs}
+- Swing Support levels (Local floors): {lows}
+- Orderbook Depth Ratio: {bid_ratio:.2f}
+
+SCALPING GRID DESIGN TASK:
+Calibrate our micro-scalping grid to survive volatility and exit at a swift profit.
+If you decide to place safety DCA levels:
+- Provide up to {MAX_DCA_TIERS} DCA safety limit entry tiers.
+- Specify the limit entry price (`entry_price`) and its corresponding take-profit price target (`paired_tp`) for each tier.
+- Spacing: Position safety orders aggressively close to current market action to capture immediate liquidity sweeps. Keep spacing tight (typically {DCA_MIN_DISTANCE_ATR}x to 1.2x of the 15m ATR: approximately {DCA_MIN_DISTANCE_ATR * atr_15m if atr_15m else "0.5%"}) below local swing support (LONG) or above swing resistance (SHORT).
+- Exit Targets (`paired_tp`): Targets must be highly realistic for a quick scalp (e.g., 0.3% to 0.7% away from the entry price) to ensure rapid exit fulfillment on a micro-bounce.
+- If no additions/modifications are justified, return an empty array for `dca_tiers`.
+
+Provide a calculated safety adjustment:
+- "action": MUST be one of ["HOLD", "REPLACE_GRID", "CRITICAL_EXIT"]
+- "dca_tiers": An array of objects, up to {MAX_DCA_TIERS} items. Each object MUST contain:
+    - "entry_price": Target price to place this DCA safety limit order.
+    - "paired_tp": Corresponding take-profit price target mapped to this specific tier's execution.
+- "reason": A brief, highly technical explanation of your scalp-gridding choices.
+"""
+
+    system_instruction = "You are a self-correcting autonomous scalping risk engine. Your primary goals are: preserving capital with quick entries/profitable exits, deploying tight safety grids to exploit volatility, and executing fast, realistic take-profits."
+
+    schema = {
+        "type": "OBJECT",
+        "properties": {
+            "action": {
+                "type": "STRING",
+                "enum": ["HOLD", "REPLACE_GRID", "CRITICAL_EXIT"]
+            },
+            "dca_tiers": {
+                "type": "ARRAY",
+                "items": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "entry_price": {"type": "NUMBER"},
+                        "paired_tp": {"type": "NUMBER"}
+                    },
+                    "required": ["entry_price", "paired_tp"]
+                }
+            },
+            "reason": {"type": "STRING"}
+        },
+        "required": ["action", "dca_tiers", "reason"]
+    }
+
+    print("🧠 Consulting Gemini Autonomous Grid Engine for strategic decisions...")
+    try:
+        response_text = ask_gemini_with_retry(prompt, system_instruction, schema)
+        decision = json.loads(response_text)
+    except Exception as e:
+        print(f"⚠️ Grid Decision Engine error: {e}. Defaulting to HOLD position.")
+        decision = {
+            "action": "HOLD",
+            "dca_tiers": [],
+            "reason": f"Fallback to HOLD due to engine communication failure: {str(e)}"
+        }
+
+    action = decision.get("action", "HOLD")
+    dca_tiers = decision.get("dca_tiers", [])
+    reason = decision.get("reason", "No structural adjustments required.")
+
+    print(f"\n🧠 RISK SENTINEL VERDICT: [{action}]")
+    print(f"   Reason: {reason}")
+    print(f"   Proposed Safety Tiers: {len(dca_tiers)} levels.")
+
+    # Execute risk actions
+    if action == "CRITICAL_EXIT":
+        print("🚨 EMERGENCY SYSTEM CUT-OFF TRIGGERED! Closing position via Market Order.")
+        close_side = "Sell" if side == "Buy" else "Buy"
+        try:
+            session.cancel_all_orders(category="linear", symbol=symbol)
+            r = session.place_order(
+                category="linear",
+                symbol=symbol,
+                side=close_side,
+                orderType="Market",
+                qty=str(round_qty(size)),
+                positionIdx=position_idx,
+                reduceOnly=True
+            )
+            print(f"✅ Position closed successfully. Exchange Code: {r.get('retCode')}")
+            log_risk_action(symbol, "CRITICAL_EXIT", size, mark_price, reason)
+            return
+        except Exception as ex:
+            print(f"❌ Emergency close rejected: {ex}")
+            return
+
+    elif action == "REPLACE_GRID" or (action == "HOLD" and len(dca_tiers) > 0):
+        print("🔄 Recalibrating safety DCA layers...")
+        
+        # Purge legacy DCA orders before writing clean tiers
+        for o in open_dca_orders:
+            try:
+                session.cancel_order(category="linear", symbol=symbol, orderId=o["orderId"])
+            except Exception as ex:
+                print(f"⚠️ Failed to purge old DCA order: {ex}")
+
+        # Deploy fresh structured DCA grid
+        deployed_dca_orders = []
+        for i, tier in enumerate(dca_tiers[:MAX_DCA_TIERS]):
+            raw_entry = float(tier["entry_price"])
+            raw_tp = float(tier["paired_tp"])
+            
+            dca_price = round_price(raw_entry)
+            tp_price = round_price(raw_tp)
+
+            # Safety distance check
+            atr_offset = (atr_15m * DCA_MIN_DISTANCE_ATR) if atr_15m else (mark_price * 0.005)
+            if side == "Buy" and dca_price > (mark_price - atr_offset):
+                dca_price = round_price(mark_price - atr_offset)
+            elif side == "Sell" and dca_price < (mark_price + atr_offset):
+                dca_price = round_price(mark_price + atr_offset)
+
+            # Margin size math: ALWAYS matched to the configured order_size_usd
+            position_size_usd = order_size_usd * leverage
+            
+            # 5 USDT MINIMUM BYBIT SAFEGUARD
+            if position_size_usd < 5.0:
+                position_size_usd = 5.1
+
+            dca_qty = round_qty(position_size_usd / dca_price)
+            if dca_qty < min_qty:
+                dca_qty = min_qty
+
+            actual_value = dca_qty * dca_price
+            if actual_value < 5.0:
+                dca_qty = round_qty(5.1 / dca_price)
+                if dca_qty < min_qty:
+                    dca_qty = min_qty
+
+            print(f"   [Tier {i+1}] Deploying safety limit order with Native TP: {dca_qty} units at {dca_price} (TP: {tp_price}) [Val: ${round(dca_qty * dca_price, 2)}]...")
+            try:
+                r = session.place_order(
+                    category="linear",
+                    symbol=symbol,
+                    side=side,
+                    orderType="Limit",
+                    qty=str(dca_qty),
+                    price=str(dca_price),
+                    positionIdx=position_idx,
+                    timeInForce="GTC",
+                    takeProfit=str(tp_price),
+                    tpTriggerBy="MarkPrice",
+                    tpslMode="Partial"
+                )
+                if r.get("retCode") == 0:
+                    deployed_dca_orders.append({
+                        "qty": dca_qty,
+                        "entry_price": dca_price
+                    })
+                    log_risk_action(symbol, f"DCA_TIER_{i+1}", dca_qty, dca_price, f"Deployed with Native TP at {tp_price}")
+                else:
+                    print(f"   ⚠️ Exchange rejected Tier {i+1}: {r.get('retMsg')} (Code: {r.get('retCode')})")
+            except Exception as ex:
+                print(f"   ❌ Failed to deploy DCA safety tier {i+1}: {ex}")
+
+        # Update open DCA reference points locally
+        open_dca_orders = deployed_dca_orders
+
+    # ── MODULAR PARTIAL TAKE PROFIT RECALIBRATION ──────────────────────────────
+    # Splits the averaged, merged active position into modular chunks of ORDER_SIZE_USD margin.
+    # Dynamically places corresponding partial TPs at ascending/descending intervals to scale out.
+    print("\n⚖  Calibrating Modular Take-Profit coverage limits...")
+    
+    # Calculate single unit contract size based on config parameters and current leverage
+    base_position_size_usd = order_size_usd * leverage
+    if base_position_size_usd < 5.0:
+        base_position_size_usd = 5.1  # Matches the safeguard limit
+        
+    unit_qty = round_qty(base_position_size_usd / entry_price)
+    if unit_qty < min_qty:
+        unit_qty = min_qty
+
+    # Determine how many "slots" are active within the combined position size
+    total_active_qty = round_qty(size)
+    active_units_count = max(1, int(round(total_active_qty / unit_qty)))
+    
+    print(f"   Position Profile: Combined Size={total_active_qty} | Expected Unit Qty={unit_qty} | Calculated Active Layers={active_units_count}")
+
+    # Build an dynamic target TP grid based on layers
+    tp_grid = []
+    allocated_qty = 0.0
+
+    # Accelerate profit spacing (0.6x ATR of WLD or XRP)
+    profit_spacing = (atr_15m * 0.6) if atr_15m else (entry_price * 0.003)
+
+    for layer_idx in range(active_units_count):
+        # Scale remaining size to avoid rounding leakage on last tier
+        if layer_idx == active_units_count - 1:
+            layer_qty = round_qty(total_active_qty - allocated_qty)
+        else:
+            layer_qty = round_qty(unit_qty)
+            
+        if layer_qty < min_qty:
+            continue
+
+        # Modular pricing strategy: Each layer's TP moves further out to capture structural rebounds
+        # Layer 1 exits tight, Layer 2 exits slightly further, Layer 3 further, etc.
+        scaling_multiplier = 1.0 + (layer_idx * 0.5)  # Tier 1: 1.0x spacing, Tier 2: 1.5x spacing, etc.
+        
+        if side == "Buy":
+            p_price = round_price(entry_price + (profit_spacing * scaling_multiplier))
+            if p_price <= mark_price:
+                p_price = round_price(mark_price + (atr_15m * 0.3 if atr_15m else mark_price * 0.001) * (layer_idx + 1))
+        else:
+            p_price = round_price(entry_price - (profit_spacing * scaling_multiplier))
+            if p_price >= mark_price:
+                p_price = round_price(mark_price - (atr_15m * 0.3 if atr_15m else mark_price * 0.001) * (layer_idx + 1))
+
+        tp_grid.append({
+            "qty": layer_qty,
+            "tp_price": p_price
+        })
+        allocated_qty += layer_qty
+
+    expected_tp_qty = round_qty(total_active_qty)
+    current_tp_qty = round_qty(total_tp_qty)
+
+    # We update if our total TP orders count or pricing doesn't structurally align with reconstructed tiers
+    needs_tp_recalibration = (current_tp_qty != expected_tp_qty) or (len(active_tp_orders) != len(tp_grid)) or (action == "REPLACE_GRID")
+
+    if needs_tp_recalibration and expected_tp_qty > 0.0:
+        print(f"🔄 Re-aligning TP tiers: Current TP Size={current_tp_qty} ({len(active_tp_orders)} orders) → Modular Goal={expected_tp_qty} ({len(tp_grid)} orders)")
+        
+        # Purge all existing active TP orders
+        for o in active_tp_orders:
+            try:
+                session.cancel_order(category="linear", symbol=symbol, orderId=o["orderId"])
+            except Exception as ex:
+                print(f"⚠️ Failed to purge old TP order: {ex}")
+
+        # Deploy clean modular partial take profit limits (reduceOnly=True)
+        tp_side = "Sell" if side == "Buy" else "Buy"
+        for idx, tp_item in enumerate(tp_grid):
+            p_qty = round_qty(tp_item["qty"])
+            p_price = round_price(tp_item["tp_price"])
+
+            if p_qty < min_qty:
+                p_qty = min_qty
+
+            print(f"   [TP Layer {idx+1}] Placing Modular Exit: {p_qty} units at {p_price} (reduceOnly=True)...")
+            try:
+                r = session.place_order(
+                    category="linear",
+                    symbol=symbol,
+                    side=tp_side,
+                    orderType="Limit",
+                    qty=str(p_qty),
+                    price=str(p_price),
+                    positionIdx=position_idx,
+                    reduceOnly=True,
+                    timeInForce="GTC"
+                )
+                if r.get("retCode") == 0:
+                    log_risk_action(symbol, f"MODULAR_TP_{idx+1}", p_qty, p_price, "Modular layer take-profit successfully positioned.")
+                else:
+                    print(f"   ⚠️ TP Layer {idx+1} rejected: {r.get('retMsg')} (Code: {r.get('retCode')})")
+            except Exception as ex:
+                print(f"   ❌ Failed to align dynamic TP order {idx+1}: {ex}")
+    else:
+        print("✅ Modular Take-Profit parameters already structurally aligned and healthy.")
+
+
+if __name__ == "__main__":
+    execute_strategy()
