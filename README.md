@@ -8,14 +8,15 @@ This project implements an end-to-end trading pipeline that:
 - **Screens** cryptocurrency markets for high-probability trade opportunities
 - **Analyzes** opportunities using Google Gemini AI with real-time market data
 - **Executes** trades with risk management and position sizing
-- **Manages** active positions with dynamic DCA (Dollar-Cost Averaging) safety grids and modular take-profit layers
+- **Manages** active positions with dynamic DCA (Dollar-Cost Averaging) safety grids and independent layer-based take-profit management
 
 ### Key Features
 
 ✅ **AI-Powered Decision Making**: Uses Google Gemini API for intelligent trade analysis  
 ✅ **Multi-Step Workflow**: Screen → AI Analysis → Order Execution  
 ✅ **Manual & Automated Modes**: Interactive dashboard or fully automated trading  
-✅ **Risk Management**: Dynamic position manager with safety grids and liquidation protection  
+✅ **Dynamic Risk Management**: Real-time position manager with adaptive safety grids and liquidation protection  
+✅ **Independent Layer Exits**: Each filled layer has its own dynamic take-profit target based on market structure  
 ✅ **High-Frequency Scalping**: Optimized for quick profits and tight exits  
 ✅ **Real-time Market Data**: Live order book analysis, ATR volatility tracking, RSI indicators  
 
@@ -150,21 +151,24 @@ Processes Gemini AI recommendations and places orders on Bybit.
 ---
 
 ### **pm.py** - Position Manager (Autonomous Risk Engine)
-The **intelligent backbone** of risk management and position scaling.
+The **intelligent backbone** of risk management and dynamic position scaling.
 
 **Core Responsibilities:**
 1. **Position Auditing**: Monitors active positions on Bybit in real-time
 2. **Risk Assessment**: Fetches live wallet balance and calculates margin utilization
-3. **Indicator Calculation**: Computes ATR (volatility), RSI (momentum), swing levels (S/R)
-4. **Gemini Consultation**: Queries AI for risk adjustments and safety grid calibration
-5. **DCA Safety Grid**: Dynamically deploys limit entry orders at strategic price levels
-6. **Modular Take-Profit**: Places layered exit orders to scale out profits gradually
+3. **Modular Layer Detection**: Automatically calculates how many active "layers" exist within the current position
+4. **Indicator Calculation**: Computes ATR (volatility), RSI (momentum), swing levels (S/R), orderbook imbalances
+5. **Gemini Consultation**: Queries AI for risk adjustments, DCA placement, and **independent layer-based exit targets**
+6. **DCA Safety Grid**: Dynamically deploys limit entry orders at strategic price levels
+7. **Dynamic Layer Exits**: Places independent take-profit targets for each active layer based on real-time market structure
 
 **Advanced Features:**
-- **Self-Correcting Logic**: Uses Gemini to evaluate position health continuously
+- **Independent Layer Management**: Each filled position layer gets its own dynamic exit price (not averaged)
+- **Structural Exit Pricing**: TP targets based on local resistance, support-turned-resistance, and orderbook imbalances
+- **Self-Correcting Logic**: Uses Gemini to continuously evaluate position health and market conditions
 - **Exponential Backoff**: Handles API rate limits gracefully
 - **Liquidity Sweeps**: Positions safety orders near order book imbalances
-- **Partial Take-Profit Layers**: Splits exits to avoid leaving money on the table
+- **Rapid Profit Locking**: Layers can exit independently at micro-bounces for quick scalp wins
 
 **Configuration Limits:**
 ```python
@@ -175,8 +179,21 @@ MAX_TOTAL_ALLOCATION_USD = 25.0        # Total risk cap per position
 
 **Risk Actions:**
 - `HOLD`: No adjustments needed, position is healthy
-- `REPLACE_GRID`: Recalibrate DCA and TP layers
+- `REPLACE_GRID`: Recalibrate DCA and layer TP targets
 - `CRITICAL_EXIT`: Emergency market close if risks exceed limits
+
+**Gemini Decision Output:**
+```json
+{
+  "action": "REPLACE_GRID",
+  "dca_tiers": [
+    {"entry_price": 2440.50, "paired_tp": 2445.00},
+    {"entry_price": 2435.00, "paired_tp": 2440.00}
+  ],
+  "active_tp_targets": [2456.75, 2460.25, 2463.50],
+  "reason": "Strong local resistance at 2456-2460. Layers 1-3 positioned for independent micro-exits..."
+}
+```
 
 **Usage (Standalone):**
 ```bash
@@ -247,10 +264,10 @@ Screener → Gemini AI → Auto-Order → PM (monitors continuously)
 
 ### **Workflow 3: Position Manager Monitoring (Option 8)**
 ```
-Launch PM → Audits active positions → Consults Gemini → Adjusts DCA/TP grids
+Launch PM → Audits active positions → Consults Gemini → Adjusts DCA/TP grids for each layer
 ```
 
-**Best for:** Managing existing positions, risk adjustment on the fly
+**Best for:** Managing existing positions, dynamic risk adjustment, independent layer scaling
 
 ### **Workflow 4: Individual Component Testing**
 - Run screener alone (Option 3)
@@ -266,8 +283,8 @@ Launch PM → Audits active positions → Consults Gemini → Adjusts DCA/TP gri
 ### High-Frequency Scalping Approach
 - **Target Timeframes**: 15-minute candles for entry/exit signals
 - **Position Duration**: Seconds to minutes per trade
-- **Profit Target**: 0.3% - 0.7% per scalp
-- **Risk Approach**: Multiple small wins vs. chasing big moves
+- **Profit Target**: 0.3% - 0.7% per scalp (per layer)
+- **Risk Approach**: Multiple small wins via independent layer exits
 
 ### Key Indicators Used
 | Indicator | Purpose | Threshold |
@@ -284,7 +301,7 @@ Launch PM → Audits active positions → Consults Gemini → Adjusts DCA/TP gri
 | Parameter | Default | Purpose |
 |-----------|---------|---------|
 | `LEVERAGE` | 25x | Position multiplier on margin |
-| `ORDER_SIZE_USD` | $0.21 | Margin per DCA tier |
+| `ORDER_SIZE_USD` | $0.21 | Margin per layer unit |
 | `MAX_TOTAL_ALLOCATION_USD` | $25 | Total risk cap per position |
 | `MAX_DCA_TIERS` | 3 | Max safety entry levels |
 | `DCA_MIN_DISTANCE_ATR` | 0.5 | Min distance below/above price for DCA |
@@ -292,7 +309,8 @@ Launch PM → Audits active positions → Consults Gemini → Adjusts DCA/TP gri
 ### Position Manager Safety Features
 ✅ **Liquidation Protection**: Monitors LiqPrice constantly  
 ✅ **Wallet Balance Checks**: Ensures sufficient margin before DCA  
-✅ **Modular Exits**: Prevents single TP from closing entire position  
+✅ **Independent Layer Exits**: Each layer scales out at its own dynamic target  
+✅ **Structural TP Pricing**: Exits based on market structure, not averages  
 ✅ **Emergency Exit**: CRITICAL_EXIT action triggers market close if risk threshold exceeded  
 
 ---
@@ -329,10 +347,11 @@ Stores the last executed order details
 ```
 
 ### `pm_history.csv`
-CSV log of all position manager actions (DCA placements, TP adjustments, emergency exits)
+CSV log of all position manager actions (DCA placements, layer TP adjustments, emergency exits)
 ```
 timestamp,symbol,action,size,execution_price,reason
 2026-06-07T19:05:00Z,ETHUSDT,DCA_TIER_1,0.5,2445.00,Deployed with Native TP at 2450.00
+2026-06-07T19:06:00Z,ETHUSDT,MODULAR_TP_1,0.5,2456.75,Layer 1 independent exit positioned at local resistance
 ```
 
 ---
@@ -367,15 +386,22 @@ timestamp,symbol,action,size,execution_price,reason
 - Ensure sufficient margin available
 - Verify leverage is set correctly
 
+### Issue: Position Manager layers not exiting at target prices
+**Solution**: 
+- Verify Gemini is returning valid `active_tp_targets` array
+- Check that orderbook has sufficient liquidity at target levels
+- Review `pm_history.csv` for deployment logs
+
 ---
 
 ## 📊 Performance Monitoring
 
 Monitor your trading performance:
-1. Review `pm_history.csv` for position management actions
-2. Check `gemini_decision.json` for AI recommendation quality
+1. Review `pm_history.csv` for position management actions and layer exits
+2. Check `gemini_decision.json` for AI recommendation quality and TP target accuracy
 3. Track win rate from `last_order.json` history
-4. Monitor average hold time and profit per trade
+4. Monitor average hold time and profit per layer exit
+5. Analyze independence of layer exits (each layer should scale out independently)
 
 ---
 
@@ -384,9 +410,9 @@ Monitor your trading performance:
 Contributions welcome! Areas for enhancement:
 - Additional screening criteria (macro indicators, sentiment analysis)
 - Multi-timeframe confirmation logic
-- Enhanced AI prompts for better decision-making
+- Enhanced AI prompts for better layer exit targeting
 - Advanced risk metrics (Sharpe ratio, max drawdown tracking)
-- Database integration for trade history
+- Database integration for trade history and layer performance analysis
 
 ---
 
@@ -395,9 +421,10 @@ Contributions welcome! Areas for enhancement:
 **This is experimental trading software.** Use at your own risk:
 - Crypto trading involves substantial risk of loss
 - Automated systems can fail unexpectedly
-- Start with small position sizes
+- Start with small position sizes and layer counts
 - Always maintain adequate emergency stop procedures
 - Do not risk capital you cannot afford to lose
+- Layer-based exits may not always fill at target prices in low liquidity conditions
 
 ---
 
@@ -408,6 +435,7 @@ For issues, questions, or suggestions:
 - Check error messages in console output
 - Verify API credentials and connectivity
 - Test individual modules before running full workflows
+- Monitor `pm_history.csv` for detailed action logs
 
 ---
 
@@ -418,5 +446,5 @@ This project is provided as-is for educational and trading purposes.
 ---
 
 **Last Updated**: June 2026  
-**Version**: v1.0  
+**Version**: v1.1  
 **Status**: Active Development
