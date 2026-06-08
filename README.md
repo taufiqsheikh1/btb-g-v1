@@ -42,11 +42,25 @@ btb-g-v1/
 Interactive CLI menu system for running trading workflows.
 
 **Features:**
-- Menu-driven interface with 7 operation modes
+- Menu-driven interface with 8 operation modes
 - Manual workflow: Screen → AI Analysis → Order execution (with confirmation)
 - Fully automated workflow: End-to-end trading without user intervention
 - Individual module testing (run screener, Gemini analysis, or order placement separately)
 - View last decision and order history
+- Launch Position Manager for autonomous risk management
+
+**Menu Options:**
+```
+[1] Run manual-confirm workflow (screen → Gemini → order)
+[2] Run fully automated auto-trade loop (screener → Gemini → auto-order)
+[3] Run screener only
+[4] Run Gemini screen only
+[5] Place order only (uses existing decision)
+[6] Show last decision
+[7] Show last order
+[8] Run Position Manager (autonomous risk engine)
+[0] Exit
+```
 
 **Usage:**
 ```bash
@@ -164,9 +178,14 @@ MAX_TOTAL_ALLOCATION_USD = 25.0        # Total risk cap per position
 - `REPLACE_GRID`: Recalibrate DCA and TP layers
 - `CRITICAL_EXIT`: Emergency market close if risks exceed limits
 
-**Usage:**
+**Usage (Standalone):**
 ```bash
 python3 pm.py  # Runs once per execution
+```
+
+**Usage (From Dashboard):**
+```
+Run main.py → Select [8] → Position Manager starts
 ```
 
 ---
@@ -226,7 +245,14 @@ Screener → Gemini AI → Auto-Order → PM (monitors continuously)
 
 **Best for:** 24/7 automated trading, scalp strategies
 
-### **Workflow 3: Individual Component Testing**
+### **Workflow 3: Position Manager Monitoring (Option 8)**
+```
+Launch PM → Audits active positions → Consults Gemini → Adjusts DCA/TP grids
+```
+
+**Best for:** Managing existing positions, risk adjustment on the fly
+
+### **Workflow 4: Individual Component Testing**
 - Run screener alone (Option 3)
 - Run Gemini analysis only (Option 4)
 - Execute standing orders (Option 5)
