@@ -471,4 +471,165 @@ Provide a calculated safety adjustment:
             atr_offset = (atr_15m * DCA_MIN_DISTANCE_ATR) if atr_15m else (mark_price * 0.005)
             if side == "Buy" and dca_price > (mark_price - atr_offset):
                 dca_price = round_price(mark_price - atr_offset)
-            elif
+            elif side == "Sell" and dca_price < (mark_price + atr_offset):
+                dca_price = round_price(mark_price + atr_offset)
+
+            # Margin size math: ALWAYS matched to the configured order_size_usd
+            position_size_usd = order_size_usd * leverage
+            if position_size_usd < 5.0:
+                position_size_usd = 5.1
+
+            dca_qty = round_qty(position_size_usd / dca_price)
+            if dca_qty < min_qty:
+                dca_qty = min_qty
+
+            actual_value = dca_qty * dca_price
+            if actual_value < 5.0:
+                dca_qty = round_qty(5.1 / dca_price)
+                if dca_qty < min_qty:
+                    dca_qty = min_qty
+
+            print(f"   [Tier {i+1}] Deploying safety limit order with Native TP: {dca_qty} units at {dca_price} (TP: {tp_price}) [Val: ${round(dca_qty * dca_price, 2)}]...")
+            try:
+                r = session.place_order(
+                    category="linear",
+                    symbol=symbol,
+                    side=side,
+                    orderType="Limit",
+                    qty=str(dca_qty),
+                    price=str(dca_price),
+                    positionIdx=position_idx,
+                    timeInForce="GTC",
+                    takeProfit=str(tp_price),
+                    tpTriggerBy="MarkPrice",
+                    tpslMode="Partial"
+                )
+                if r.get("retCode") == 0:
+                    deployed_dca_orders.append({
+                        "qty": dca_qty,
+                        "entry_price": dca_price
+                    })
+                    log_risk_action(symbol, f"DCA_TIER_{i+1}", dca_qty, dca_price, f"Deployed with Native TP at {tp_price}")
+                else:
+                    print(f"   ⚠️ Exchange rejected Tier {i+1}: {r.get('retMsg')} (Code: {r.get('retCode')})")
+            except Exception as ex:
+                print(f"   ❌ Failed to deploy DCA safety tier {i+1}: {ex}")
+
+        # Update open DCA reference points locally
+        open_dca_orders = deployed_dca_orders
+
+    # ── MODULAR DYNAMIC TAKE PROFIT RECALIBRATION ──────────────────────────────
+    # Re-build TP targets for our live active layers based on Gemini's structural target recommendations.
+    print("\n⚖  Calibrating Modular Take-Profit coverage limits...")
+    
+    tp_grid = []
+    allocated_qty = 0.0
+
+    # Fallback profit spacing parameters
+    profit_spacing = (atr_15m * 0.6) if atr_15m else (entry_price * 0.003)
+
+    for layer_idx in range(active_units_count):
+        if layer_idx == active_units_count - 1:
+            layer_qty = round_qty(total_active_qty - allocated_qty)
+        else:
+            layer_qty = round_qty(unit_qty)
+            
+        if layer_qty < min_qty:
+            continue
+
+        # Check if Gemini provided a dynamic active target for this specific tier
+        p_price = 0.0
+        if layer_idx < len(active_tp_targets):
+            p_price = round_price(float(active_tp_targets[layer_idx]))
+
+        # Dynamic target verification & fallback safety (to prevent crossing or holding too far out)
+        if p_price <= 0.0:
+            scaling_multiplier = 1.0 + (layer_idx * 0.5)
+            if side == "Buy":
+                p_price = round_price(entry_price + (profit_spacing * scaling_multiplier))
+                if p_price <= mark_price:
+                    p_price = round_price(mark_price + (atr_15m * 0.3 if atr_15m else mark_price * 0.001) * (layer_idx + 1))
+            else:
+                p_price = round_price(entry_price - (profit_spacing * scaling_multiplier))
+                if p_price >= mark_price:
+                    p_price = round_price(mark_price - (atr_15m * 0.3 if atr_15m else mark_price * 0.001) * (layer_idx + 1))
+
+        tp_grid.append({
+            "qty": layer_qty,
+            "tp_price": p_price
+        })
+        allocated_qty += layer_qty
+
+    # ── THE GRANULAR STAIRCASE SPREADER & LADDERING ALGORITHM ──────────────────
+    # Prevents duplicates from grouping together on the exchange by applying a micro-ladder offset.
+    # Spreads close levels apart so that every single layer can scale out independently.
+    print("🪜 Spreading and laddering modular targets into a granular exit staircase...")
+    seen_prices = {}
+    for idx, tp_item in enumerate(tp_grid):
+        raw_price = tp_item["tp_price"]
+        if raw_price in seen_prices:
+            seen_prices[raw_price] += 1
+            # Spacing of 0.1x ATR per duplicated level creates a natural staircase
+            step_offset = (atr_15m * 0.1) if atr_15m else (raw_price * 0.0008)
+            
+            # Ladder upwards for longs, downwards for shorts
+            if side == "Buy":
+                adjusted_price = raw_price + (seen_prices[raw_price] * step_offset)
+            else:
+                adjusted_price = raw_price - (seen_prices[raw_price] * step_offset)
+            
+            tp_grid[idx]["tp_price"] = round_price(adjusted_price)
+        else:
+            seen_prices[raw_price] = 0
+
+    expected_tp_qty = round_qty(total_active_qty)
+    current_tp_qty = round_qty(total_tp_qty)
+
+    # We update if our total TP orders count or pricing doesn't structurally align with reconstructed tiers
+    needs_tp_recalibration = (current_tp_qty != expected_tp_qty) or (len(active_tp_orders) != len(tp_grid)) or (action == "REPLACE_GRID")
+
+    if needs_tp_recalibration and expected_tp_qty > 0.0:
+        print(f"🔄 Re-aligning TP tiers: Current TP Size={current_tp_qty} ({len(active_tp_orders)} orders) → Modular Goal={expected_tp_qty} ({len(tp_grid)} orders)")
+        
+        # Purge all existing active TP orders
+        for o in active_tp_orders:
+            try:
+                session.cancel_order(category="linear", symbol=symbol, orderId=o["orderId"])
+            except Exception as ex:
+                print(f"⚠️ Failed to purge old TP order: {ex}")
+
+        # Deploy clean modular partial take profit limits (reduceOnly=True)
+        tp_side = "Sell" if side == "Buy" else "Buy"
+        for idx, tp_item in enumerate(tp_grid):
+            p_qty = round_qty(tp_item["qty"])
+            p_price = round_price(tp_item["tp_price"])
+
+            if p_qty < min_qty:
+                p_qty = min_qty
+
+            print(f"   [TP Layer {idx+1}] Placing Modular Exit: {p_qty} units at {p_price} (reduceOnly=True)...")
+            try:
+                r = session.place_order(
+                    category="linear",
+                    symbol=symbol,
+                    side=tp_side,
+                    orderType="Limit",
+                    qty=str(p_qty),
+                    price=str(p_price),
+                    positionIdx=position_idx,
+                    reduceOnly=True,
+                    timeInForce="GTC"
+                )
+                if r.get("retCode") == 0:
+                    print(f"      ✅ [TP Layer {idx+1}] Successfully placed at {p_price}!")
+                    log_risk_action(symbol, f"MODULAR_TP_{idx+1}", p_qty, p_price, f"Modular dynamic target. Price: {p_price}")
+                else:
+                    print(f"      ⚠️ [TP Layer {idx+1}] Rejected: {r.get('retMsg')} (Code: {r.get('retCode')})")
+            except Exception as ex:
+                print(f"      ❌ Failed to place dynamic TP order {idx+1}: {ex}")
+    else:
+        print("✅ Modular Take-Profit parameters already structurally aligned and healthy.")
+
+
+if __name__ == "__main__":
+    execute_strategy()
