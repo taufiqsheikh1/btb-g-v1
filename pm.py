@@ -23,6 +23,8 @@ import config
 # ── CONFIGURATION & LIMITS ───────────────────────────────────────────────────
 BASE_URL = "https://api.bybit.com"
 GEMINI_API_KEY = getattr(config, "GEMINI_API_KEY", "")
+if not GEMINI_API_KEY:
+    raise ValueError("GEMINI_API_KEY is not set in config.py — cannot start Position Manager.")
 # Configured model is gemini-3.1-flash-lite
 GEMINI_URL = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent?key={GEMINI_API_KEY}"
 PM_LOG_FILE = "pm_history.csv"
@@ -61,38 +63,62 @@ def ask_gemini_with_retry(prompt, system_instruction, response_schema=None):
                 result = r.json()
                 text = result["candidates"][0]["content"]["parts"][0]["text"]
                 return text
-            elif r.status_code == 429: # Rate limit
-                pass
-        except Exception:
-            pass
+            elif r.status_code == 429:
+                print(f"  ⚠️ Gemini attempt {attempt + 1}: rate limited (429). Retrying in {delay}s...")
+            else:
+                print(f"  ⚠️ Gemini attempt {attempt + 1}: HTTP {r.status_code} — {r.text[:200]}")
+        except Exception as e:
+            print(f"  ⚠️ Gemini attempt {attempt + 1} exception: {e}")
         time.sleep(delay)
-    
-    raise RuntimeWarning("Gemini API became unresponsive after 5 retries with exponential backoff.")
+
+    raise RuntimeError("Gemini API became unresponsive after 5 retries with exponential backoff.")
 
 
 # ── BYBIT DATA FETCHERS ───────────────────────────────────────────────────────
 
-def get_klines(symbol, interval, limit=50):
-    r = requests.get(f"{BASE_URL}/v5/market/kline", params={
-        "category": "linear", "symbol": symbol,
-        "interval": interval, "limit": limit,
-    }, timeout=10)
-    raw = r.json()["result"]["list"]
-    candles = []
-    for row in reversed(raw):
-        candles.append({
-            "time": int(row[0]), "open": float(row[1]),
-            "high": float(row[2]), "low": float(row[3]),
-            "close": float(row[4]), "volume": float(row[5]),
-        })
-    return candles
+def get_klines(symbol, interval, limit=50, retries=3):
+    for attempt in range(retries):
+        try:
+            r = requests.get(f"{BASE_URL}/v5/market/kline", params={
+                "category": "linear", "symbol": symbol,
+                "interval": interval, "limit": limit,
+            }, timeout=10)
+            r.raise_for_status()
+            data = r.json()
+            if data.get("retCode", 0) != 0:
+                raise ValueError(f"Bybit error {data.get('retCode')}: {data.get('retMsg')}")
+            raw = data["result"]["list"]
+            candles = []
+            for row in reversed(raw):
+                candles.append({
+                    "time": int(row[0]), "open": float(row[1]),
+                    "high": float(row[2]), "low": float(row[3]),
+                    "close": float(row[4]), "volume": float(row[5]),
+                })
+            return candles
+        except Exception as e:
+            print(f"  ⚠️ get_klines attempt {attempt + 1} failed: {e}")
+            if attempt < retries - 1:
+                time.sleep(2 ** attempt)
+    raise RuntimeError(f"get_klines failed for {symbol}/{interval} after {retries} attempts.")
 
 
-def get_orderbook(symbol, limit=20):
-    r = requests.get(f"{BASE_URL}/v5/market/orderbook", params={
-        "category": "linear", "symbol": symbol, "limit": limit,
-    }, timeout=10)
-    return r.json()["result"]
+def get_orderbook(symbol, limit=20, retries=3):
+    for attempt in range(retries):
+        try:
+            r = requests.get(f"{BASE_URL}/v5/market/orderbook", params={
+                "category": "linear", "symbol": symbol, "limit": limit,
+            }, timeout=10)
+            r.raise_for_status()
+            data = r.json()
+            if data.get("retCode", 0) != 0:
+                raise ValueError(f"Bybit error {data.get('retCode')}: {data.get('retMsg')}")
+            return data["result"]
+        except Exception as e:
+            print(f"  ⚠️ get_orderbook attempt {attempt + 1} failed: {e}")
+            if attempt < retries - 1:
+                time.sleep(2 ** attempt)
+    raise RuntimeError(f"get_orderbook failed for {symbol} after {retries} attempts.")
 
 
 def get_instrument_info(symbol, session):
@@ -200,10 +226,10 @@ def swing_levels(candles, lookback=30):
 
 def log_risk_action(symbol, action, size, price, reason):
     """Appends risk adjustment records to the position history CSV."""
-    file_exists = os.path.exists(PM_LOG_FILE)
+    write_header = not os.path.exists(PM_LOG_FILE) or os.path.getsize(PM_LOG_FILE) == 0
     with open(PM_LOG_FILE, "a", newline="") as f:
         writer = csv.writer(f)
-        if not file_exists:
+        if write_header:
             writer.writerow(["timestamp", "symbol", "action", "size", "execution_price", "reason"])
         writer.writerow([datetime.now(timezone.utc).isoformat(), symbol, action, size, price, reason])
 
@@ -213,10 +239,33 @@ def execute_strategy():
     bybit_api_key = getattr(config, "BYBIT_API_KEY", getattr(config, "API_KEY", None))
     bybit_api_secret = getattr(config, "BYBIT_API_SECRET", getattr(config, "API_SECRET", None))
     order_size_usd = getattr(config, "ORDER_SIZE_USD", getattr(config, "MARGIN_SIZE_USD", 1.0))
+    config_leverage = getattr(config, "LEVERAGE", None)
 
     if not bybit_api_key or not bybit_api_secret:
         print("❌ Bybit credentials missing. Update config.py first.")
         return
+
+    # ── LOAD ORIGINAL TRADE LEVERAGE ─────────────────────────────────────────
+    # pm.py derives unit_qty using the leverage that was ACTUALLY used to open
+    # the initial position. The position object on Bybit reports the symbol-level
+    # leverage setting, which can diverge from the per-trade leverage chosen by
+    # Gemini. We read from last_order.json first (most accurate), fall back to
+    # gemini_decision.json, then config.LEVERAGE, then position leverage.
+    original_leverage = None
+    for artifact, key in [("last_order.json", "leverage"), ("gemini_decision.json", "leverage")]:
+        try:
+            with open(artifact) as f:
+                data = json.load(f)
+                val = data.get(key)
+                if val and int(float(val)) > 0:
+                    original_leverage = int(float(val))
+                    print(f"📂 Trade leverage loaded from {artifact}: {original_leverage}x")
+                    break
+        except (FileNotFoundError, Exception):
+            pass
+    if original_leverage is None and config_leverage:
+        original_leverage = int(config_leverage)
+        print(f"📂 Trade leverage fallback to config.LEVERAGE: {original_leverage}x")
 
     session = HTTP(testnet=False, api_key=bybit_api_key, api_secret=bybit_api_secret)
 
@@ -233,6 +282,12 @@ def execute_strategy():
         print("🟢 No active positions found. Position Manager is dormant. Exiting.")
         return
 
+    # Warn if multiple positions exist — we manage them one at a time per cycle
+    if len(positions_list) > 1:
+        unmanaged = [p.get("symbol", "?") for p in positions_list[1:]]
+        print(f"⚠️  {len(unmanaged)} additional position(s) found but NOT managed this cycle: {unmanaged}")
+        print(f"   Re-run pm.py after this cycle to manage remaining positions.")
+
     # Choose first open position to manage
     pos = positions_list[0]
     symbol = pos.get("symbol")
@@ -242,11 +297,17 @@ def execute_strategy():
     size = float(pos.get("size", 0.0))
     entry_price = float(pos.get("avgPrice") or pos.get("entryPrice") or 0.0)
     mark_price = float(pos.get("markPrice") or 0.0)
-    leverage = float(pos.get("leverage") or 10.0)
+    pos_leverage = float(pos.get("leverage") or 10.0)
     unrealized_pnl = float(pos.get("unrealisedPnl") or pos.get("unrealizedPnl") or 0.0)
     liq_price = float(pos.get("liqPrice") or 0.0)
     position_idx = int(pos.get("positionIdx", 0)) # Hedge vs One-way index
-    
+
+    # Resolve final leverage for unit sizing: prefer original trade leverage,
+    # fall back to position-reported leverage only as last resort.
+    if original_leverage is None:
+        original_leverage = int(pos_leverage)
+        print(f"⚠️  No trade artifact found. Using position-reported leverage: {original_leverage}x (may be inaccurate)")
+
     if entry_price <= 0:
         print("⚠️ Entry price fetched is invalid (0). Aborting calibration loop to safeguard collateral.")
         return
@@ -256,13 +317,13 @@ def execute_strategy():
     balance_info = get_wallet_balance_usdt(session)
     print(f"   Wallet Balance: ${balance_info['total_wallet_balance']} | Available: ${balance_info['available_balance']}")
 
-    # Calculate performance metrics
-    margin = (size * entry_price) / leverage
+    # Calculate performance metrics using position leverage (accurate for margin display)
+    margin = (size * entry_price) / pos_leverage
     pnl_pct = (unrealized_pnl / margin) * 100 if margin > 0 else 0.0
 
     print(f"\n⚡ Active Position Found: {symbol} | Side: {side} | Size: {size}")
     print(f"   Entry: {entry_price} | Current Mark: {mark_price}")
-    print(f"   Leverage: {leverage}x | Margin: ${round(margin, 2)} | Unrealized PnL: {round(pnl_pct, 2)}%")
+    print(f"   Position Leverage: {pos_leverage}x | Trade Leverage (sizing): {original_leverage}x | Margin: ${round(margin, 2)} | Unrealized PnL: {round(pnl_pct, 2)}%")
 
     # Fetch instrument filter criteria
     filters = get_instrument_info(symbol, session)
@@ -302,28 +363,41 @@ def execute_strategy():
 
     # Gather Context Indicators
     print("⚙️  Calculating live indicators & scanning orderbook imbalance...")
-    c15 = get_klines(symbol, "15", limit=60)
+    try:
+        c15 = get_klines(symbol, "15", limit=60)
+    except RuntimeError as e:
+        print(f"❌ Cannot fetch candles: {e}. Aborting to protect position.")
+        return
     closes_15 = [c["close"] for c in c15]
     atr_15m = calc_atr(c15)
     rsi_15m = calc_rsi(closes_15)
     highs, lows = swing_levels(c15)
-    
+
     # Scan current active orderbook depth
-    ob = get_orderbook(symbol, limit=10)
+    try:
+        ob = get_orderbook(symbol, limit=10)
+    except RuntimeError as e:
+        print(f"⚠️ Orderbook fetch failed: {e}. Defaulting to neutral bid ratio.")
+        ob = {"b": [], "a": []}
     bid_vol = sum(float(b[1]) for b in ob.get("b", []))
     ask_vol = sum(float(a[1]) for a in ob.get("a", []))
     bid_ratio = bid_vol / (bid_vol + ask_vol) if (bid_vol + ask_vol) > 0 else 0.5
 
-    # Determine modular sizing layers inside position
-    base_position_size_usd = order_size_usd * leverage
+    # Determine modular sizing layers inside position.
+    # Uses original_leverage (from last_order.json/gemini_decision.json) to match
+    # the exact margin-per-unit that order.py used when placing the initial trade.
+    base_position_size_usd = order_size_usd * original_leverage
     if base_position_size_usd < 5.0:
         base_position_size_usd = 5.1
     unit_qty = round_qty(base_position_size_usd / entry_price)
     if unit_qty < min_qty:
         unit_qty = min_qty
-    
+
     total_active_qty = round_qty(size)
-    active_units_count = max(1, int(round(total_active_qty / unit_qty)))
+    # Use floor (not round) to avoid over-counting layers due to rounding artifacts
+    active_units_count = max(1, math.floor(total_active_qty / unit_qty))
+
+    print(f"   Unit sizing: ${order_size_usd} margin × {original_leverage}x = ${base_position_size_usd:.2f} → unit_qty={unit_qty} | Active layers: {active_units_count}")
 
     # Prepare highly tactical, scalp-centric prompt for Gemini
     prompt = f"""You are a hyper-focused, legendary high-frequency scalping risk manager.
@@ -344,7 +418,7 @@ ACTIVE POSITION STATE:
 - Total Active Filled Layers: {active_units_count} layers
 - Position Average Entry Price: {entry_price}
 - Current Mark Price: {mark_price}
-- Dynamic Leverage Set: {leverage}x
+- Dynamic Leverage Set: {original_leverage}x
 - Current Unrealized PnL: {unrealized_pnl} USDT ({pnl_pct:.2f}% return on margin)
 - Open safety DCA orders: {len(open_dca_orders)} tiers
 
@@ -448,34 +522,49 @@ Provide a calculated safety adjustment:
             print(f"❌ Emergency close rejected: {ex}")
             return
 
-    elif action == "REPLACE_GRID" or (action == "HOLD" and len(dca_tiers) > 0):
+    elif action == "REPLACE_GRID":
         print("🔄 Recalibrating safety DCA layers...")
-        
+
         # Purge legacy DCA orders before writing clean tiers
         for o in open_dca_orders:
             try:
                 session.cancel_order(category="linear", symbol=symbol, orderId=o["orderId"])
+                time.sleep(0.1)  # Rate limit guard between cancels
             except Exception as ex:
                 print(f"⚠️ Failed to purge old DCA order: {ex}")
 
         # Deploy fresh structured DCA grid
         deployed_dca_orders = []
+        total_deployed_usd = 0.0
         for i, tier in enumerate(dca_tiers[:MAX_DCA_TIERS]):
+            # Allocation cap guard
+            if total_deployed_usd + order_size_usd > MAX_TOTAL_ALLOCATION_USD:
+                print(f"   ⛔ Allocation cap ${MAX_TOTAL_ALLOCATION_USD} reached. Skipping tier {i+1} and beyond.")
+                break
+
             raw_entry = float(tier["entry_price"])
             raw_tp = float(tier["paired_tp"])
-            
+
             dca_price = round_price(raw_entry)
             tp_price = round_price(raw_tp)
 
-            # Safety distance check
+            # Hard directional check — DCA must be on the correct side of mark price
+            if side == "Buy" and dca_price >= mark_price:
+                print(f"   ⛔ Tier {i+1} DCA price {dca_price} >= mark {mark_price} for LONG. Skipping invalid tier.")
+                continue
+            if side == "Sell" and dca_price <= mark_price:
+                print(f"   ⛔ Tier {i+1} DCA price {dca_price} <= mark {mark_price} for SHORT. Skipping invalid tier.")
+                continue
+
+            # Safety distance check — must be at least ATR offset away from mark
             atr_offset = (atr_15m * DCA_MIN_DISTANCE_ATR) if atr_15m else (mark_price * 0.005)
             if side == "Buy" and dca_price > (mark_price - atr_offset):
                 dca_price = round_price(mark_price - atr_offset)
             elif side == "Sell" and dca_price < (mark_price + atr_offset):
                 dca_price = round_price(mark_price + atr_offset)
 
-            # Margin size math: ALWAYS matched to the configured order_size_usd
-            position_size_usd = order_size_usd * leverage
+            # Margin size math: ALWAYS matched to the configured order_size_usd × original_leverage
+            position_size_usd = order_size_usd * original_leverage
             if position_size_usd < 5.0:
                 position_size_usd = 5.1
 
@@ -504,11 +593,13 @@ Provide a calculated safety adjustment:
                     tpTriggerBy="MarkPrice",
                     tpslMode="Partial"
                 )
+                time.sleep(0.1)  # Rate limit guard between order placements
                 if r.get("retCode") == 0:
                     deployed_dca_orders.append({
                         "qty": dca_qty,
                         "entry_price": dca_price
                     })
+                    total_deployed_usd += order_size_usd
                     log_risk_action(symbol, f"DCA_TIER_{i+1}", dca_qty, dca_price, f"Deployed with Native TP at {tp_price}")
                 else:
                     print(f"   ⚠️ Exchange rejected Tier {i+1}: {r.get('retMsg')} (Code: {r.get('retCode')})")
@@ -521,26 +612,42 @@ Provide a calculated safety adjustment:
     # ── MODULAR DYNAMIC TAKE PROFIT RECALIBRATION ──────────────────────────────
     # Re-build TP targets for our live active layers based on Gemini's structural target recommendations.
     print("\n⚖  Calibrating Modular Take-Profit coverage limits...")
-    
+
     tp_grid = []
-    allocated_qty = 0.0
+    # Use integer-based qty tracking to avoid float accumulation errors.
+    # All quantities are converted to integer units of qty_step, then back at the end.
+    qty_step_int_factor = round(1 / qty_step)  # e.g. qty_step=0.01 -> factor=100
+    total_active_units_int = round(total_active_qty * qty_step_int_factor)
+    unit_qty_int = round(unit_qty * qty_step_int_factor)
+    allocated_units_int = 0
 
     # Fallback profit spacing parameters
     profit_spacing = (atr_15m * 0.6) if atr_15m else (entry_price * 0.003)
 
     for layer_idx in range(active_units_count):
+        # Last layer gets all remaining qty (integer subtraction — no float drift)
         if layer_idx == active_units_count - 1:
-            layer_qty = round_qty(total_active_qty - allocated_qty)
+            layer_units_int = total_active_units_int - allocated_units_int
         else:
-            layer_qty = round_qty(unit_qty)
-            
+            layer_units_int = unit_qty_int
+
+        layer_qty = round(layer_units_int / qty_step_int_factor, len(str(qty_step).split(".")[-1]))
+
         if layer_qty < min_qty:
+            print(f"   ⚠️ Layer {layer_idx+1}: computed qty {layer_qty} < min_qty {min_qty}. Skipping.")
             continue
 
         # Check if Gemini provided a dynamic active target for this specific tier
         p_price = 0.0
         if layer_idx < len(active_tp_targets):
-            p_price = round_price(float(active_tp_targets[layer_idx]))
+            candidate = round_price(float(active_tp_targets[layer_idx]))
+            # Directional validation: TP must be on the profitable side of mark price
+            if side == "Buy" and candidate > mark_price:
+                p_price = candidate
+            elif side == "Sell" and candidate < mark_price:
+                p_price = candidate
+            else:
+                print(f"   ⚠️ Layer {layer_idx+1}: Gemini TP {candidate} is on wrong side of mark {mark_price}. Using fallback.")
 
         # Dynamic target verification & fallback safety (to prevent crossing or holding too far out)
         if p_price <= 0.0:
@@ -558,7 +665,7 @@ Provide a calculated safety adjustment:
             "qty": layer_qty,
             "tp_price": p_price
         })
-        allocated_qty += layer_qty
+        allocated_units_int += layer_units_int
 
     # ── THE GRANULAR STAIRCASE SPREADER & LADDERING ALGORITHM ──────────────────
     # Prevents duplicates from grouping together on the exchange by applying a micro-ladder offset.
@@ -571,16 +678,20 @@ Provide a calculated safety adjustment:
             seen_prices[raw_price] += 1
             # Spacing of 0.1x ATR per duplicated level creates a natural staircase
             step_offset = (atr_15m * 0.1) if atr_15m else (raw_price * 0.0008)
-            
+
             # Ladder upwards for longs, downwards for shorts
             if side == "Buy":
                 adjusted_price = raw_price + (seen_prices[raw_price] * step_offset)
             else:
                 adjusted_price = raw_price - (seen_prices[raw_price] * step_offset)
-            
+
             tp_grid[idx]["tp_price"] = round_price(adjusted_price)
         else:
             seen_prices[raw_price] = 0
+
+    # Re-sort the staircase to prevent crossed levels after de-duplication
+    # LONG: ascending staircase (lowest TP exits first); SHORT: descending (highest TP exits first)
+    tp_grid.sort(key=lambda x: x["tp_price"], reverse=(side == "Sell"))
 
     expected_tp_qty = round_qty(total_active_qty)
     current_tp_qty = round_qty(total_tp_qty)
@@ -595,6 +706,7 @@ Provide a calculated safety adjustment:
         for o in active_tp_orders:
             try:
                 session.cancel_order(category="linear", symbol=symbol, orderId=o["orderId"])
+                time.sleep(0.1)  # Rate limit guard between cancels
             except Exception as ex:
                 print(f"⚠️ Failed to purge old TP order: {ex}")
 
@@ -620,6 +732,7 @@ Provide a calculated safety adjustment:
                     reduceOnly=True,
                     timeInForce="GTC"
                 )
+                time.sleep(0.1)  # Rate limit guard between order placements
                 if r.get("retCode") == 0:
                     print(f"      ✅ [TP Layer {idx+1}] Successfully placed at {p_price}!")
                     log_risk_action(symbol, f"MODULAR_TP_{idx+1}", p_qty, p_price, f"Modular dynamic target. Price: {p_price}")
