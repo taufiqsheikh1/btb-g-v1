@@ -19,6 +19,7 @@ MENU = {
     "5": ("Place order only (uses existing decision)",          "order"),
     "6": ("Show last decision",                                 "show_decision"),
     "7": ("Show last order",                                    "show_order"),
+    "8": ("Run Position Manager (autonomous risk engine)",      "pm"),
 }
 
 
@@ -108,6 +109,15 @@ def main():
 
         elif choice == "7":
             show_json("last_order.json")
+
+        elif choice == "8":
+            print("\n  🔄 Running Position Manager (Autonomous Risk Engine) …")
+            try:
+                import pm
+                importlib.reload(pm)
+                pm.execute_strategy()
+            except Exception as e:
+                print(f"  ❌ Position Manager error: {e}")
 
         else:
             print("  Invalid option.")
