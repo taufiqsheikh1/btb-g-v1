@@ -80,7 +80,60 @@ def set_bybit_leverage(symbol, leverage, session):
             print(f"    ⚠️  Leverage sync update warning: {e}")
 
 
-def run():
+def cancel_other_coin_orders(symbol, session):
+    """
+    Checks all open orders across all linear symbols.
+    - If open orders exist on coins OTHER than `symbol`, cancels them all.
+    - If open orders exist on the same `symbol`, leaves them untouched.
+    """
+    print(f"\n🔍  Checking for open orders on other coins …")
+    try:
+        response = session.get_open_orders(category="linear", settleCoin="USDT")
+        all_orders = response.get("result", {}).get("list", [])
+    except Exception as e:
+        print(f"    ⚠️  Could not fetch open orders: {e}")
+        return
+
+    # Split orders into same-coin and other-coin buckets
+    other_orders = [o for o in all_orders if o.get("symbol") != symbol]
+    same_orders  = [o for o in all_orders if o.get("symbol") == symbol]
+
+    if same_orders:
+        print(f"    ℹ️  {len(same_orders)} existing order(s) found on {symbol} — keeping them.")
+
+    if not other_orders:
+        print(f"    ✅  No open orders found on other coins. Proceeding.")
+        return
+
+    # Group by symbol for clean logging
+    other_symbols = sorted(set(o["symbol"] for o in other_orders))
+    print(f"    ⚠️  Found open orders on other coin(s): {', '.join(other_symbols)}")
+    print(f"    🧹  Cancelling {len(other_orders)} order(s) on other coins …")
+
+    cancelled, failed = 0, 0
+    for order in other_orders:
+        other_symbol = order["symbol"]
+        order_id     = order["orderId"]
+        try:
+            session.cancel_order(
+                category="linear",
+                symbol=other_symbol,
+                orderId=order_id,
+            )
+            print(f"       ✅  Cancelled order {order_id} on {other_symbol}")
+            cancelled += 1
+        except Exception as e:
+            print(f"       ❌  Failed to cancel order {order_id} on {other_symbol}: {e}")
+            failed += 1
+
+    print(f"    🏁  Cleanup complete — {cancelled} cancelled, {failed} failed.")
+
+
+def run(auto=False):
+    """
+    auto=False  → interactive mode (manual confirmation prompt, default behaviour).
+    auto=True   → looper/automated mode (skips confirmation prompt, places immediately).
+    """
     try:
         with open("gemini_decision.json") as f:
             decision = json.load(f)
@@ -140,10 +193,17 @@ def run():
     print(f"  Qty       : {qty_str} (position value ~${round(qty * entry, 2)})")
     print(f"{'─'*40}")
 
-    confirm = input("\n  Confirm order? (y/n): ").strip().lower()
-    if confirm != "y":
-        print("  ❌  Order cancelled.")
-        return None
+    if auto:
+        print("\n  🤖  Auto mode — skipping confirmation prompt.")
+    else:
+        confirm = input("\n  Confirm order? (y/n): ").strip().lower()
+        if confirm != "y":
+            print("  ❌  Order cancelled.")
+            return None
+
+    # Cancel any open orders on OTHER coins before placing this order.
+    # Orders on the same coin (symbol) are intentionally left untouched.
+    cancel_other_coin_orders(symbol, session)
 
     print(f"\n📤  Placing order …")
     try:
@@ -193,4 +253,4 @@ def run():
 
 
 if __name__ == "__main__":
-    run()
+    run(auto=False)  # Interactive / manual mode when run directly

@@ -260,24 +260,38 @@ def step1_choose_trade(coins, btc):
         if k != "candles_5m_last6"
     } for c in coins], indent=2)
 
-    prompt = f"""You are an elite high-frequency scalper. You must select exactly one trade setup right now.
+    prompt = f"""You are an elite high-frequency scalper selecting the single best micro-scalp trade available right now.
+
+STRATEGY CONTEXT:
+- Goal: Capture a fast, high-probability micro price move using high leverage on a small margin.
+- Target: 30–40% return on margin from a tight TP, placed at the nearest credible structural level.
+- No stop loss is used. The position manager handles exits externally.
+- Minimum acceptable Risk/Reward: {MIN_RR} (move to TP vs distance to nearest invalidation).
 
 MARKET CONTEXT:
 - BTC regime: {btc['regime']} | Price: ${btc['btc_price']} | RSI 1h: {btc['rsi_1h']} | ADX 1h: {btc['adx_1h']}
 
-CANDIDATES:
+CANDIDATES (enriched with live market data):
 {coins_json}
 
+EVALUATION CRITERIA (rank each candidate mentally before choosing):
+1. Momentum clarity — is price action decisive in one direction? (RSI, EMA alignment, candle structure)
+2. Orderbook conviction — does the bid/ask imbalance support the intended direction?
+3. Volatility suitability — is ATR high enough for a meaningful micro move without being chaotic?
+4. Funding rate — avoid heavily negative (for LONG) or positive (for SHORT) funding that fights the trade.
+5. BTC alignment — does the BTC regime support this direction?
+
 TASK:
-1. Choose the absolute best candidate from the list.
-2. Determine trade direction (LONG or SHORT).
-3. Skip is not allowed.
+1. Score and rank all candidates mentally.
+2. Select the single best candidate and direction (LONG or SHORT).
+3. Write a detailed thesis (3–4 sentences) explaining: why this coin, why this direction, what structural level the TP will target, and what makes this the cleanest setup right now. This thesis will be passed directly to the execution engine — be specific and actionable.
 
 Reply ONLY valid JSON:
 {{
   "symbol": "DOGEUSDT",
   "direction": "LONG",
-  "why_chosen": "Explain chosen coin direction in 2 sentences"
+  "why_chosen": "2-sentence summary",
+  "thesis": "Full 3-4 sentence actionable thesis covering coin selection rationale, directional conviction, target structural level for TP, and current setup quality."
 }}"""
 
     resp = ask_gemini(prompt, temperature=0.1)
@@ -289,6 +303,7 @@ Reply ONLY valid JSON:
 def step2_define_params(coin, btc, fresh):
     symbol    = coin["symbol"]
     direction = coin["direction"]
+    thesis    = coin.get("thesis", coin.get("why_chosen", "No thesis provided."))
     close     = fresh["close"]
 
     candles_str = "\n".join([
@@ -296,37 +311,43 @@ def step2_define_params(coin, btc, fresh):
         for c in fresh["candles_15m"][-15:]
     ])
 
-    prompt = f"""You are an elite high-frequency scalp execution engine. 
-Our strategy uses high leverage with micro margin amounts to capture quick price target moves.
-We do NOT use a Stop Loss in this initial placement (our external manager handles exit rules later).
+    prompt = f"""You are an elite high-frequency scalp execution engine. Your job is to define precise entry, TP, and leverage parameters for a trade that has already been selected and analysed.
+
+TRADE SELECTION THESIS (from Step 1 — your parameters must be consistent with this analysis):
+"{thesis}"
 
 TRADE DIRECTION:
 - Symbol: {symbol}
 - Direction: {direction}
 - Current market price: {close}
+- BTC regime: {btc['regime']}
 
 FRESH MARKET DATA:
 - RSI 15m: {fresh['rsi_15m']} | RSI 1h: {fresh['rsi_1h']}
 - EMA9/21 (15m): {fresh['ema9_15m']} / {fresh['ema21_15m']}
+- EMA20/50 (1h): {fresh['ema20_1h']} / {fresh['ema50_1h']}
 - ATR 15m: {fresh['atr_15m']} ({fresh['atr_pct']}% of price)
+- VWAP 15m: {fresh['vwap_15m']} | Above VWAP: {fresh['above_vwap']}
+- BB Upper/Lower: {fresh['bb_upper']} / {fresh['bb_lower']}
 - Swing highs: {fresh['swing_highs']}
 - Swing lows: {fresh['swing_lows']}
-- LAST 15 CANDLES:
+- LAST 15 CANDLES (15m):
 {candles_str}
 
 SCALPING MATH & GOALS:
-1. TARGET MOVE (Take Profit): Find a realistic micro price target based on immediate 5m/15m volatility (e.g., typical 1-2 candle price expansion).
-2. RETURN ON MARGIN GOAL: We target a 30% to 40% gain on our margin (0.30 to 0.40 RoM) from this micro move.
-3. DYNAMIC LEVERAGE CALCULATION:
-   - Calculate the Price Move Percentage (Target Price Change / Entry Price).
-   - Leverage = Target Return on Margin / Price Move Percentage.
-   - Example: If the target move is a 1% price change and we want 35% return on margin, Leverage = 35x.
-   - Ensure you output a calculated leverage value between 10 and 100.
+1. ENTRY: Place the limit entry at the current close or a slightly better price if the candle structure supports it (e.g. just above a micro support for LONG).
+2. TAKE PROFIT: Place TP at the nearest credible structural resistance (LONG) or support (SHORT) visible in the candle data or swing levels — consistent with the thesis above. This must be a realistic 1–3 candle expansion target, not an arbitrary offset.
+3. RETURN ON MARGIN GOAL: We target 30–40% gain on margin. Use this to derive leverage:
+   - Price Move % = (TP - Entry) / Entry  [use absolute value]
+   - Leverage = Target RoM (0.30–0.40) / Price Move %
+   - Clamp leverage between 10x and 100x.However, we need to make sure that leverage is enough to make the order value at least 5.5 USDT.
+4. MINIMUM RR: The ratio of (TP distance / nearest invalidation distance) must be at least {MIN_RR}. If the setup does not meet this threshold, still provide the best possible parameters and reflect it in a lower confidence score.
+5. CONFIDENCE: Score 0–100 based on: indicator alignment with direction, candle momentum, VWAP/BB position, swing level clarity, and whether the thesis is well-supported by current data. Be honest — a weak setup should score below 60.
 
 RULES:
-- Limit entry price should be placed at the current close or slightly optimized for execution.
-- No stop loss (SL) is used. Set "sl" to 0.0 in the response.
-- Target a take profit (TP) representing your micro target.
+- TP must be strictly above entry for LONG, strictly below entry for SHORT.
+- No stop loss. Set "sl" to 0.0.
+- entry_logic and tp_logic must directly reference the thesis and specific data points (e.g. "RSI at 34 recovering from oversold, TP at swing high {fresh['swing_highs'][-1] if fresh['swing_highs'] else 'N/A'}").
 
 Reply ONLY valid JSON:
 {{
@@ -335,8 +356,9 @@ Reply ONLY valid JSON:
   "sl": 0.0,
   "target_move_pct": 0.0,
   "calculated_leverage": 0,
-  "entry_logic": "Explain limit optimization logic",
-  "tp_logic": "Why this price target is highly realistic for a quick scalp"
+  "confidence": 0,
+  "entry_logic": "Specific entry rationale referencing thesis and indicator data",
+  "tp_logic": "Specific TP rationale referencing structural level from thesis"
 }}"""
 
     resp = ask_gemini(prompt, temperature=0.1)
@@ -361,83 +383,117 @@ def run():
         return None
 
     print(f"✅  BTC regime: {btc['regime']}")
-    print(f"📊  Enriching top screener candidate ...")
-    
-    enriched_top = enrich_coin(coins[0])
-    print(f"    → {enriched_top['symbol']} enriched successfully.")
 
-    # STEP 1: Decide Trade
-    print(f"\n🤖  Step 1: Choosing coin and direction …")
+    # ── Enrich top 5 candidates ───────────────────────────────────────────────
+    top_coins = coins[:5]
+    print(f"📊  Enriching top {len(top_coins)} screener candidates …")
+    enriched = []
+    for coin in top_coins:
+        ec = enrich_coin(coin)
+        status = "✅" if "enrich_error" not in ec else "⚠️ "
+        print(f"    {status} {ec['symbol']}" + (f" — enrich error: {ec['enrich_error']}" if "enrich_error" in ec else ""))
+        enriched.append(ec)
+
+    if not enriched:
+        print("❌  All enrichments failed. Cannot trade.")
+        return None
+
+    # ── STEP 1: Choose coin + direction + thesis ───────────────────────────────
+    print(f"\n🤖  Step 1: Choosing best candidate from {len(enriched)} coins …")
     try:
-        trade_choice = step1_choose_trade([enriched_top], btc)
-        symbol = trade_choice.get("symbol", enriched_top["symbol"])
+        trade_choice = step1_choose_trade(enriched, btc)
+        symbol    = trade_choice.get("symbol", enriched[0]["symbol"])
         direction = trade_choice.get("direction", "LONG")
+        thesis    = trade_choice.get("thesis", trade_choice.get("why_chosen", ""))
     except Exception as e:
-        print(f"    ⚠️  Gemini Error choosing coin: {e}. Defaulting to Top Screener Coin (LONG).")
-        symbol = enriched_top["symbol"]
+        print(f"    ⚠️  Gemini Error choosing coin: {e}. Defaulting to top screener coin (LONG).")
+        symbol    = enriched[0]["symbol"]
         direction = "LONG"
-        trade_choice = {
-            "symbol": symbol,
-            "direction": direction,
-            "why_chosen": "Fallback to top screener coin due to API disruption."
-        }
+        thesis    = "Fallback to top screener coin due to API disruption."
+        trade_choice = {"symbol": symbol, "direction": direction,
+                        "why_chosen": thesis, "thesis": thesis}
 
-    print(f"    ✅ Selected: {symbol} {direction}")
-    print(f"    Thesis: {trade_choice.get('why_chosen')}")
+    print(f"    ✅  Selected : {symbol} {direction}")
+    print(f"    Why chosen : {trade_choice.get('why_chosen')}")
+    print(f"    Thesis     : {thesis}")
 
-    # Fetch fresh indicators for parameters
-    print(f"\n⚙️   Fetching indicators for {symbol} …")
+    # Attach thesis to trade_choice so step2 receives it
+    trade_choice["thesis"] = thesis
+
+    # ── Fetch fresh indicators for chosen symbol ───────────────────────────────
+    print(f"\n⚙️   Fetching deep indicators for {symbol} …")
     fresh = get_fresh_indicators(symbol)
     close = fresh["close"]
 
-    # STEP 2: Entry Parameters with Dynamic Leverage
-    print(f"\n🤖  Step 2: Calculating scalping parameters and target leverage …")
+    # ── STEP 2: Entry / TP / Leverage / Confidence ────────────────────────────
+    print(f"\n🤖  Step 2: Calculating execution parameters …")
+    params   = None
+    entry    = close
+    tp       = None
+    leverage = 30
+    confidence = 0
+
     try:
-        params = step2_define_params(trade_choice, btc, fresh)
-        entry = float(params.get("entry", close))
-        tp = float(params.get("tp"))
-        sl = 0.0  # Force zero stop loss configuration
-        leverage = int(params.get("calculated_leverage", 30))
+        params     = step2_define_params(trade_choice, btc, fresh)
+        entry      = float(params.get("entry", close))
+        tp         = float(params.get("tp", 0))
+        leverage   = int(params.get("calculated_leverage", 30))
+        confidence = int(params.get("confidence", 0))
     except Exception as e:
-        print(f"    ⚠️  Gemini Error defining parameters: {e}. Utilizing algorithmic backup parameters.")
+        print(f"    ⚠️  Gemini Error defining parameters: {e}. Using algorithmic fallback.")
         params = None
 
-    # Algorithmic backup
-    if not params or not tp or entry <= 0 or tp <= 0 or leverage <= 0:
-        entry = close
-        atr = fresh["atr_15m"] if fresh["atr_15m"] else (close * 0.005)
-        # Target a micro move of ~0.8% of the price
-        move_pct = 0.008
-        leverage = 40  # 40x leverage * 0.8% price move = 32% return on margin
-        if direction == "LONG":
-            tp = round(entry * (1 + move_pct), 6)
+    # ── TP direction guard (#6) ────────────────────────────────────────────────
+    # Ensures TP is strictly on the profitable side of entry before proceeding.
+    tp_valid = (
+        tp is not None and tp > 0 and
+        ((direction == "LONG"  and tp > entry) or
+         (direction == "SHORT" and tp < entry))
+    )
+
+    if not tp_valid:
+        if tp is not None and tp > 0:
+            print(f"    ⚠️  Gemini returned TP {tp} on wrong side of entry {entry} for {direction}. Using ATR fallback.")
         else:
-            tp = round(entry * (1 - move_pct), 6)
-        sl = 0.0
+            print(f"    ⚠️  Gemini returned invalid TP. Using ATR fallback.")
+
+        # Algorithmic fallback — ATR-aware, direction-correct
+        entry    = close
+        atr      = fresh["atr_15m"] if fresh["atr_15m"] else (close * 0.005)
+        move_pct = 0.008
+        leverage = max(10, min(100, round(0.35 / move_pct)))  # ~43x for 0.8% move targeting 35% RoM
+        if direction == "LONG":
+            tp = round(entry * (1 + move_pct), 8)
+        else:
+            tp = round(entry * (1 - move_pct), 8)
+        confidence = 40  # Lower confidence to reflect fallback
         params = {
-            "entry_logic": "Algorithmic execution fallback.",
-            "tp_logic": "Quick scalp target utilizing a standard 0.8% move with 40x leverage fallback."
+            "entry_logic": "Algorithmic fallback — Gemini TP was invalid or wrong direction.",
+            "tp_logic": f"ATR-based fallback: {move_pct*100}% micro move targeting ~35% RoM at {leverage}x.",
         }
 
-    # Restrict calculated leverage to safe boundaries (10x - 100x)
+    # ── Clamp leverage ─────────────────────────────────────────────────────────
     leverage = max(10, min(100, leverage))
 
-    # Success & Save Decision
+    sl = 0.0  # No SL — managed externally
+
+    # ── Build and save decision ────────────────────────────────────────────────
     decision = {
-        "timestamp":        datetime.now(timezone.utc).isoformat(),
-        "symbol":           symbol,
-        "direction":        direction,
-        "entry":            entry,
-        "sl":               sl,
-        "tp":               tp,
-        "leverage":         leverage,
-        "confidence":       90,
-        "margin_size_usd":  ORDER_SIZE_USD,
+        "timestamp":         datetime.now(timezone.utc).isoformat(),
+        "symbol":            symbol,
+        "direction":         direction,
+        "entry":             entry,
+        "sl":                sl,
+        "tp":                tp,
+        "leverage":          leverage,
+        "confidence":        confidence,
+        "margin_size_usd":   ORDER_SIZE_USD,
         "target_return_pct": "30% - 40%",
-        "why_chosen":       trade_choice.get("why_chosen"),
-        "entry_logic":      params.get("entry_logic"),
-        "tp_logic":         params.get("tp_logic"),
-        "btc_regime":       btc["regime"]
+        "why_chosen":        trade_choice.get("why_chosen"),
+        "thesis":            thesis,
+        "entry_logic":       params.get("entry_logic") if params else "",
+        "tp_logic":          params.get("tp_logic") if params else "",
+        "btc_regime":        btc["regime"],
     }
 
     with open("gemini_decision.json", "w") as f:
@@ -452,6 +508,7 @@ def run():
     print(f"  Take Profit (TP) : {decision['tp']}")
     print(f"  Stop Loss (SL)   : NONE (Managed externally)")
     print(f"  Dynamic Leverage : {decision['leverage']}x")
+    print(f"  Confidence       : {decision['confidence']}/100")
     print(f"  Target return    : {decision['target_return_pct']} on Margin")
     print(f"{'═'*50}")
     print(f"\n✅  Saved to gemini_decision.json\n")

@@ -3,8 +3,11 @@ pm.py — Self-Correcting Autonomous Risk Engine (Position Grid Manager)
 Continuously audits active positions and wallet balances on Bybit, consults Gemini for real-time risk evaluations,
 and dynamically manages a matched safety DCA entry ladder with natively attached partial TP limits.
 
-Splits combined active positions into independent, modular partial TP levels matching the configured 
-unit sizes from config.py, and programmatically spreads them into an ascending/descending staircase ladder.
+TP Management Policy:
+- DCA limit orders are placed with embedded partial TPs (takeProfit param) — always.
+- Standalone reduceOnly close orders: only created if the active position has NO existing
+  reduceOnly coverage on the correct close side. If any coverage exists, it is left completely
+  untouched. New standalone TPs are only placed to fill a gap (uncovered qty).
 
 Run standalone:
     python3 pm.py
@@ -400,10 +403,9 @@ def execute_strategy():
     print(f"   Unit sizing: ${order_size_usd} margin × {original_leverage}x = ${base_position_size_usd:.2f} → unit_qty={unit_qty} | Active layers: {active_units_count}")
 
     # Prepare highly tactical, scalp-centric prompt for Gemini
-    prompt = f"""You are a hyper-focused, legendary high-frequency scalping risk manager.
-Our active position requires rapid micro-scalp calibration, tight DCA safety orders, and quick profitable exits.
+    prompt = f"""You are a hyper-focused high-frequency scalping risk manager responsible for grid calibration on an active leveraged position.
 
-Our priority is fast turnover times (seconds to minutes). We aim to lock in small profits quickly, avoiding prolonged exposure.
+Our priority is fast turnover (seconds to minutes): tight DCA safety nets, quick re-entry at structural demand/supply, and embedded per-tier exits that lock small profits before structure deteriorates.
 
 PORTFOLIO DETAILS:
 - Total Wallet Balance: {balance_info['total_wallet_balance']} USDT
@@ -414,38 +416,37 @@ ACTIVE POSITION STATE:
 - Symbol: {symbol}
 - Direction: {"LONG (Buy)" if side == "Buy" else "SHORT (Sell)"}
 - Combined Active Position Size: {total_active_qty} units
-- Single Layer Size: {unit_qty} units (Matches ${order_size_usd} margin)
+- Single Layer Size: {unit_qty} units (= ${order_size_usd} margin at {original_leverage}x)
 - Total Active Filled Layers: {active_units_count} layers
-- Position Average Entry Price: {entry_price}
+- Average Entry Price: {entry_price}
 - Current Mark Price: {mark_price}
-- Dynamic Leverage Set: {original_leverage}x
-- Current Unrealized PnL: {unrealized_pnl} USDT ({pnl_pct:.2f}% return on margin)
-- Open safety DCA orders: {len(open_dca_orders)} tiers
+- Leverage: {original_leverage}x
+- Unrealized PnL: {unrealized_pnl} USDT ({pnl_pct:.2f}% on margin)
+- Existing open DCA safety orders: {len(open_dca_orders)} tiers
 
-MARKET VOLATILITY & STRUCTURE:
-- 15m ATR (Volatility guide): {atr_15m} ({(atr_15m/mark_price)*100:.3f}% of price)
+MARKET CONTEXT:
+- 15m ATR: {atr_15m} ({(atr_15m/mark_price)*100:.3f}% of price) — your volatility ruler
 - 15m RSI: {rsi_15m}
-- Swing Resistance levels (Ceilings): {highs}
-- Swing Support levels (Floors): {lows}
-- Orderbook Depth Ratio (Bids vs Asks): {bid_ratio:.2f}
+- Recent Swing Highs (resistance): {highs}
+- Recent Swing Lows (support): {lows}
+- Orderbook Bid/Ask Depth Ratio: {bid_ratio:.2f} (>0.5 = bid-heavy, <0.5 = ask-heavy)
 
-SCALPING GRID DESIGN TASK:
-Calibrate our micro-scalping grid to survive volatility and exit at swift profit targets.
-1. DCA Grid: If we need support tiers to absorb pullbacks, provide up to {MAX_DCA_TIERS} DCA limit entry levels (`dca_tiers`).
-   - Keep spacing tight (typically {DCA_MIN_DISTANCE_ATR}x to 1.2x of the 15m ATR).
-   - Ensure safety levels are below local support (for LONG) or above resistance (for SHORT).
-2. Take Profit targets: We do NOT calculate exit targets relative to average entry. As the position size grows, focus on dynamic, independent exits to manage risk and lock in rapid profits.
-   - For EACH active filled layer ({active_units_count} active layers), specify an optimal independent Take Profit exit price (`active_tp_targets`).
-   - Targets should be based purely on local structure: local resistance blocks, local support-turned-resistance zones, orderbook imbalances, or immediate counter-trend micro-bounds.
-   - These targets can be below the average entry price (if the position is currently in drawdown and a minor rally is likely to reject at a local ceiling, letting us scale out of layers at small losses or breakeven to reduce risk).
+YOUR TASK — DCA GRID CALIBRATION:
+Decide whether the current safety grid needs replacing, and if so, propose up to {MAX_DCA_TIERS} new DCA limit entry tiers.
 
-Provide a calculated safety adjustment:
-- "action": MUST be one of ["HOLD", "REPLACE_GRID", "CRITICAL_EXIT"]
-- "dca_tiers": An array of objects, up to {MAX_DCA_TIERS} items. Each object MUST contain:
-    - "entry_price": Target price to place this DCA safety limit order.
-    - "paired_tp": Corresponding take-profit price target mapped to this specific tier's execution.
-- "active_tp_targets": An array of EXACTLY {active_units_count} numbers. Each number represents the absolute target exit price for each of our active filled layers.
-- "reason": A brief, highly technical explanation of your scalp-gridding and exit pricing choices.
+Decision logic to apply:
+- HOLD: Grid is appropriately placed relative to current structure. No recalibration needed.
+- REPLACE_GRID: Grid is stale, misaligned with current structure, or price has moved enough that existing levels are no longer meaningful safety nets. Propose fresh tiers.
+- CRITICAL_EXIT: Position is in acute danger (approaching liquidation, catastrophic structure break, runaway adverse move). Close immediately via market order.
+
+For each DCA tier you propose:
+- "entry_price": Place below current demand zones for LONG, above resistance for SHORT. Space tiers {DCA_MIN_DISTANCE_ATR}x–1.2x ATR apart. Do not cluster — each tier must serve a distinct structural purpose.
+- "paired_tp": The exit price for that specific tier if it fills. Target the nearest credible structural resistance (LONG) or support (SHORT) above/below entry. This should be a realistic micro-scalp exit — where price is structurally likely to stall — not an arbitrary offset.
+
+Return:
+- "action": one of ["HOLD", "REPLACE_GRID", "CRITICAL_EXIT"]
+- "dca_tiers": array of up to {MAX_DCA_TIERS} objects with "entry_price" and "paired_tp"
+- "reason": technically grounded explanation — cite the specific ATR context, RSI state, swing levels, and orderbook imbalance that drove your decision. Be specific, not generic.
 """
 
     system_instruction = "You are a self-correcting autonomous scalping risk engine. Your primary goals are: preserving capital with quick entries/profitable exits, deploying tight safety grids to exploit volatility, and executing fast, realistic take-profits."
@@ -468,13 +469,9 @@ Provide a calculated safety adjustment:
                     "required": ["entry_price", "paired_tp"]
                 }
             },
-            "active_tp_targets": {
-                "type": "ARRAY",
-                "items": {"type": "NUMBER"}
-            },
             "reason": {"type": "STRING"}
         },
-        "required": ["action", "dca_tiers", "active_tp_targets", "reason"]
+        "required": ["action", "dca_tiers", "reason"]
     }
 
     print("🧠 Consulting Gemini Autonomous Grid Engine for strategic decisions...")
@@ -486,19 +483,16 @@ Provide a calculated safety adjustment:
         decision = {
             "action": "HOLD",
             "dca_tiers": [],
-            "active_tp_targets": [],
             "reason": f"Fallback to HOLD due to engine communication failure: {str(e)}"
         }
 
     action = decision.get("action", "HOLD")
     dca_tiers = decision.get("dca_tiers", [])
-    active_tp_targets = decision.get("active_tp_targets", [])
     reason = decision.get("reason", "No structural adjustments required.")
 
     print(f"\n🧠 RISK SENTINEL VERDICT: [{action}]")
     print(f"   Reason: {reason}")
     print(f"   Proposed Safety Tiers: {len(dca_tiers)} levels.")
-    print(f"   Dynamic Active TP Levels: {active_tp_targets}")
 
     # Execute risk actions
     if action == "CRITICAL_EXIT":
@@ -609,109 +603,156 @@ Provide a calculated safety adjustment:
         # Update open DCA reference points locally
         open_dca_orders = deployed_dca_orders
 
-    # ── MODULAR DYNAMIC TAKE PROFIT RECALIBRATION ──────────────────────────────
-    # Re-build TP targets for our live active layers based on Gemini's structural target recommendations.
-    print("\n⚖  Calibrating Modular Take-Profit coverage limits...")
+    # ── STANDALONE TP COVERAGE AUDIT ──────────────────────────────────────────
+    # Policy: never touch existing reduceOnly close orders.
+    # Only act if the active position has NO reduceOnly coverage on the correct
+    # close side at all — meaning zero qty of close orders exist for this position.
+    # If any coverage exists (even partial), leave everything untouched.
+    print("\n📋 Auditing standalone TP coverage for active position...")
 
-    tp_grid = []
-    # Use integer-based qty tracking to avoid float accumulation errors.
-    # All quantities are converted to integer units of qty_step, then back at the end.
-    qty_step_int_factor = round(1 / qty_step)  # e.g. qty_step=0.01 -> factor=100
-    total_active_units_int = round(total_active_qty * qty_step_int_factor)
-    unit_qty_int = round(unit_qty * qty_step_int_factor)
-    allocated_units_int = 0
+    tp_close_side = "Sell" if side == "Buy" else "Buy"
 
-    # Fallback profit spacing parameters
-    profit_spacing = (atr_15m * 0.6) if atr_15m else (entry_price * 0.003)
+    # Filter reduceOnly orders that are on the correct closing side for this position
+    directional_tp_orders = [
+        o for o in active_tp_orders
+        if o.get("side") == tp_close_side
+    ]
+    covered_tp_qty = round_qty(sum(float(o.get("qty", 0.0)) for o in directional_tp_orders))
 
-    for layer_idx in range(active_units_count):
-        # Last layer gets all remaining qty (integer subtraction — no float drift)
-        if layer_idx == active_units_count - 1:
-            layer_units_int = total_active_units_int - allocated_units_int
-        else:
-            layer_units_int = unit_qty_int
+    if covered_tp_qty > 0:
+        print(f"✅ Existing TP coverage detected: {covered_tp_qty} units across {len(directional_tp_orders)} order(s). Leaving untouched.")
+    else:
+        print(f"⚠️  No standalone TP coverage found for {side} position ({total_active_qty} units). Consulting Gemini for exit targets...")
 
-        layer_qty = round(layer_units_int / qty_step_int_factor, len(str(qty_step).split(".")[-1]))
+        # ── SECONDARY GEMINI PROMPT: TP PLACEMENT ONLY ────────────────────────
+        tp_prompt = f"""You are a precise scalping exit strategist. An active leveraged position has no close orders protecting it and needs standalone take-profit limit orders placed now.
 
-        if layer_qty < min_qty:
-            print(f"   ⚠️ Layer {layer_idx+1}: computed qty {layer_qty} < min_qty {min_qty}. Skipping.")
-            continue
+POSITION:
+- Symbol: {symbol}
+- Direction: {"LONG (Buy)" if side == "Buy" else "SHORT (Sell)"}
+- Total Position Size: {total_active_qty} units
+- Layer Unit Size: {unit_qty} units (= ${order_size_usd} margin at {original_leverage}x)
+- Number of Active Layers: {active_units_count}
+- Average Entry Price: {entry_price}
+- Current Mark Price: {mark_price}
+- Leverage: {original_leverage}x
+- Unrealized PnL: {unrealized_pnl} USDT ({pnl_pct:.2f}% on margin)
 
-        # Check if Gemini provided a dynamic active target for this specific tier
-        p_price = 0.0
-        if layer_idx < len(active_tp_targets):
-            candidate = round_price(float(active_tp_targets[layer_idx]))
-            # Directional validation: TP must be on the profitable side of mark price
-            if side == "Buy" and candidate > mark_price:
-                p_price = candidate
-            elif side == "Sell" and candidate < mark_price:
-                p_price = candidate
+MARKET CONTEXT:
+- 15m ATR: {atr_15m} ({(atr_15m/mark_price)*100:.3f}% of price)
+- 15m RSI: {rsi_15m}
+- Recent Swing Highs (resistance): {highs}
+- Recent Swing Lows (support): {lows}
+- Orderbook Bid/Ask Depth Ratio: {bid_ratio:.2f}
+
+YOUR TASK:
+Place {active_units_count} independent take-profit exit prices — one per active layer — as reduceOnly limit orders to close this position in layers.
+
+Rules:
+- Each TP must be on the profitable side of the current mark price: above mark for LONG, below mark for SHORT.
+- Price each TP at a structurally meaningful level: nearest local resistance cluster for LONG, nearest support for SHORT. Use the swing highs/lows and ATR context — do not just add a fixed offset.
+- Stagger the targets so each layer exits at a progressively better price (ascending staircase for LONG, descending for SHORT). Layers deeper in profit can target further structure.
+- Do not cluster all exits at the same price. Each level must be distinct and serve an independent structural purpose.
+- If the position is in drawdown and a minor bounce is structurally capped (e.g. RSI recovering but hitting resistance), it is acceptable to set early layers near breakeven or at a small loss to reduce exposure — risk management over ego.
+
+Return exactly {active_units_count} target prices in the "tp_targets" array, ordered from nearest to furthest from current mark price.
+"""
+
+        tp_system = "You are a surgical scalping exit engine. Your only job is pricing independent layer exits at structurally sound levels. Be precise, be realistic, and account for current momentum and market structure."
+
+        tp_schema = {
+            "type": "OBJECT",
+            "properties": {
+                "tp_targets": {
+                    "type": "ARRAY",
+                    "items": {"type": "NUMBER"}
+                },
+                "reason": {"type": "STRING"}
+            },
+            "required": ["tp_targets", "reason"]
+        }
+
+        try:
+            tp_response = ask_gemini_with_retry(tp_prompt, tp_system, tp_schema)
+            tp_decision = json.loads(tp_response)
+            raw_tp_targets = tp_decision.get("tp_targets", [])
+            tp_reason = tp_decision.get("reason", "")
+            print(f"   🧠 Gemini TP targets: {raw_tp_targets}")
+            print(f"   Reason: {tp_reason}")
+        except Exception as e:
+            print(f"⚠️ TP Gemini call failed: {e}. Building fallback targets from ATR structure.")
+            raw_tp_targets = []
+            tp_reason = f"Fallback due to Gemini failure: {str(e)}"
+
+        # ── BUILD TP GRID FROM TARGETS ─────────────────────────────────────────
+        # Integer-based qty tracking to avoid float accumulation drift
+        qty_step_int_factor = round(1 / qty_step)
+        total_active_units_int = round(total_active_qty * qty_step_int_factor)
+        unit_qty_int = round(unit_qty * qty_step_int_factor)
+        allocated_units_int = 0
+
+        profit_spacing = (atr_15m * 0.6) if atr_15m else (entry_price * 0.003)
+
+        tp_grid = []
+        for layer_idx in range(active_units_count):
+            # Last layer absorbs any remaining qty to avoid float drift
+            if layer_idx == active_units_count - 1:
+                layer_units_int = total_active_units_int - allocated_units_int
             else:
-                print(f"   ⚠️ Layer {layer_idx+1}: Gemini TP {candidate} is on wrong side of mark {mark_price}. Using fallback.")
+                layer_units_int = unit_qty_int
 
-        # Dynamic target verification & fallback safety (to prevent crossing or holding too far out)
-        if p_price <= 0.0:
-            scaling_multiplier = 1.0 + (layer_idx * 0.5)
-            if side == "Buy":
-                p_price = round_price(entry_price + (profit_spacing * scaling_multiplier))
-                if p_price <= mark_price:
-                    p_price = round_price(mark_price + (atr_15m * 0.3 if atr_15m else mark_price * 0.001) * (layer_idx + 1))
+            layer_qty = round(layer_units_int / qty_step_int_factor, len(str(qty_step).split(".")[-1]))
+
+            if layer_qty < min_qty:
+                print(f"   ⚠️ Layer {layer_idx+1}: computed qty {layer_qty} < min_qty {min_qty}. Skipping.")
+                continue
+
+            p_price = 0.0
+            if layer_idx < len(raw_tp_targets):
+                candidate = round_price(float(raw_tp_targets[layer_idx]))
+                if side == "Buy" and candidate > mark_price:
+                    p_price = candidate
+                elif side == "Sell" and candidate < mark_price:
+                    p_price = candidate
+                else:
+                    print(f"   ⚠️ Layer {layer_idx+1}: Gemini TP {candidate} wrong side of mark {mark_price}. Using fallback.")
+
+            # Fallback: ATR-based staircase if Gemini target invalid or missing
+            if p_price <= 0.0:
+                scaling_multiplier = 1.0 + (layer_idx * 0.5)
+                if side == "Buy":
+                    p_price = round_price(entry_price + (profit_spacing * scaling_multiplier))
+                    if p_price <= mark_price:
+                        p_price = round_price(mark_price + (atr_15m * 0.3 if atr_15m else mark_price * 0.001) * (layer_idx + 1))
+                else:
+                    p_price = round_price(entry_price - (profit_spacing * scaling_multiplier))
+                    if p_price >= mark_price:
+                        p_price = round_price(mark_price - (atr_15m * 0.3 if atr_15m else mark_price * 0.001) * (layer_idx + 1))
+
+            tp_grid.append({"qty": layer_qty, "tp_price": p_price})
+            allocated_units_int += layer_units_int
+
+        # ── STAIRCASE DE-DUPLICATION ───────────────────────────────────────────
+        print("🪜 Spreading TP targets into granular staircase...")
+        seen_prices = {}
+        for idx, tp_item in enumerate(tp_grid):
+            raw_price = tp_item["tp_price"]
+            if raw_price in seen_prices:
+                seen_prices[raw_price] += 1
+                step_offset = (atr_15m * 0.1) if atr_15m else (raw_price * 0.0008)
+                if side == "Buy":
+                    adjusted = raw_price + (seen_prices[raw_price] * step_offset)
+                else:
+                    adjusted = raw_price - (seen_prices[raw_price] * step_offset)
+                tp_grid[idx]["tp_price"] = round_price(adjusted)
             else:
-                p_price = round_price(entry_price - (profit_spacing * scaling_multiplier))
-                if p_price >= mark_price:
-                    p_price = round_price(mark_price - (atr_15m * 0.3 if atr_15m else mark_price * 0.001) * (layer_idx + 1))
+                seen_prices[raw_price] = 0
 
-        tp_grid.append({
-            "qty": layer_qty,
-            "tp_price": p_price
-        })
-        allocated_units_int += layer_units_int
+        # Sort: ascending for LONG (lowest exits first), descending for SHORT
+        tp_grid.sort(key=lambda x: x["tp_price"], reverse=(side == "Sell"))
 
-    # ── THE GRANULAR STAIRCASE SPREADER & LADDERING ALGORITHM ──────────────────
-    # Prevents duplicates from grouping together on the exchange by applying a micro-ladder offset.
-    # Spreads close levels apart so that every single layer can scale out independently.
-    print("🪜 Spreading and laddering modular targets into a granular exit staircase...")
-    seen_prices = {}
-    for idx, tp_item in enumerate(tp_grid):
-        raw_price = tp_item["tp_price"]
-        if raw_price in seen_prices:
-            seen_prices[raw_price] += 1
-            # Spacing of 0.1x ATR per duplicated level creates a natural staircase
-            step_offset = (atr_15m * 0.1) if atr_15m else (raw_price * 0.0008)
-
-            # Ladder upwards for longs, downwards for shorts
-            if side == "Buy":
-                adjusted_price = raw_price + (seen_prices[raw_price] * step_offset)
-            else:
-                adjusted_price = raw_price - (seen_prices[raw_price] * step_offset)
-
-            tp_grid[idx]["tp_price"] = round_price(adjusted_price)
-        else:
-            seen_prices[raw_price] = 0
-
-    # Re-sort the staircase to prevent crossed levels after de-duplication
-    # LONG: ascending staircase (lowest TP exits first); SHORT: descending (highest TP exits first)
-    tp_grid.sort(key=lambda x: x["tp_price"], reverse=(side == "Sell"))
-
-    expected_tp_qty = round_qty(total_active_qty)
-    current_tp_qty = round_qty(total_tp_qty)
-
-    # We update if our total TP orders count or pricing doesn't structurally align with reconstructed tiers
-    needs_tp_recalibration = (current_tp_qty != expected_tp_qty) or (len(active_tp_orders) != len(tp_grid)) or (action == "REPLACE_GRID")
-
-    if needs_tp_recalibration and expected_tp_qty > 0.0:
-        print(f"🔄 Re-aligning TP tiers: Current TP Size={current_tp_qty} ({len(active_tp_orders)} orders) → Modular Goal={expected_tp_qty} ({len(tp_grid)} orders)")
-        
-        # Purge all existing active TP orders
-        for o in active_tp_orders:
-            try:
-                session.cancel_order(category="linear", symbol=symbol, orderId=o["orderId"])
-                time.sleep(0.1)  # Rate limit guard between cancels
-            except Exception as ex:
-                print(f"⚠️ Failed to purge old TP order: {ex}")
-
-        # Deploy clean modular partial take profit limits (reduceOnly=True)
-        tp_side = "Sell" if side == "Buy" else "Buy"
+        # ── DEPLOY STANDALONE TP ORDERS ────────────────────────────────────────
+        print(f"🔄 Deploying {len(tp_grid)} standalone TP close orders ({tp_close_side}, reduceOnly)...")
         for idx, tp_item in enumerate(tp_grid):
             p_qty = round_qty(tp_item["qty"])
             p_price = round_price(tp_item["tp_price"])
@@ -719,12 +760,12 @@ Provide a calculated safety adjustment:
             if p_qty < min_qty:
                 p_qty = min_qty
 
-            print(f"   [TP Layer {idx+1}] Placing Modular Exit: {p_qty} units at {p_price} (reduceOnly=True)...")
+            print(f"   [TP Layer {idx+1}] Placing: {p_qty} units at {p_price} (reduceOnly=True)...")
             try:
                 r = session.place_order(
                     category="linear",
                     symbol=symbol,
-                    side=tp_side,
+                    side=tp_close_side,
                     orderType="Limit",
                     qty=str(p_qty),
                     price=str(p_price),
@@ -732,16 +773,14 @@ Provide a calculated safety adjustment:
                     reduceOnly=True,
                     timeInForce="GTC"
                 )
-                time.sleep(0.1)  # Rate limit guard between order placements
+                time.sleep(0.1)
                 if r.get("retCode") == 0:
-                    print(f"      ✅ [TP Layer {idx+1}] Successfully placed at {p_price}!")
-                    log_risk_action(symbol, f"MODULAR_TP_{idx+1}", p_qty, p_price, f"Modular dynamic target. Price: {p_price}")
+                    print(f"      ✅ [TP Layer {idx+1}] Placed at {p_price}!")
+                    log_risk_action(symbol, f"STANDALONE_TP_{idx+1}", p_qty, p_price, f"Gap-fill TP. {tp_reason}")
                 else:
                     print(f"      ⚠️ [TP Layer {idx+1}] Rejected: {r.get('retMsg')} (Code: {r.get('retCode')})")
             except Exception as ex:
-                print(f"      ❌ Failed to place dynamic TP order {idx+1}: {ex}")
-    else:
-        print("✅ Modular Take-Profit parameters already structurally aligned and healthy.")
+                print(f"      ❌ Failed to place TP order {idx+1}: {ex}")
 
 
 if __name__ == "__main__":
