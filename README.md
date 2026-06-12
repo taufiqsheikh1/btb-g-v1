@@ -12,6 +12,7 @@ Contents
 - Key components (what each file does)
 - Configuration
 - Running the bot
+- Beginner-friendly setup & run (looper quickstart)
 - Artifacts produced
 - Safety & troubleshooting
 
@@ -85,6 +86,94 @@ Running
 - Autonomous full operation:
   - python3 looper.py  # runs 15-min cycles and handles SGSO/PM automatically
 
+Beginner-friendly setup & run (looper quickstart)
+Follow these steps to get a local instance running the looper safely for testing.
+
+1. Clone the repo
+
+```bash
+git clone https://github.com/taufiqsheikh1/btb-g-v1.git
+cd btb-g-v1
+```
+
+2. Create a Python virtual environment and install deps
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install --upgrade pip
+pip install requests pybit
+```
+
+3. Create config.py
+
+```bash
+cp config.py.example config.py
+```
+
+Edit `config.py` and set at minimum:
+- BYBIT_API_KEY and BYBIT_API_SECRET — your Bybit API keys
+- GEMINI_API_KEY — your Google Gemini API key (or leave blank to disable Gemini calls)
+- ORDER_SIZE_USD — use a very small value for testing (e.g., 0.21 or 0.5)
+- LEVERAGE — optional fallback leverage (e.g., 10)
+
+Important: to avoid unexpected live trades while testing, set ORDER_SIZE_USD to a very small value and/or leave Bybit keys empty. Without Bybit keys, order placement will not proceed.
+
+4. Optional: Use Bybit testnet
+
+The code uses `HTTP(testnet=False)` by default. To test on Bybit testnet, you must either:
+- Modify the `HTTP(testnet=False, ...)` constructor calls in `looper.py`, `order.py`, and `pm.py` to `HTTP(testnet=True, ...)`, and use Testnet API keys; or
+- Replace the HTTP instantiation with environment-controlled wrapper that passes testnet flag.
+
+5. Dry-run checks
+
+- Run the screener to confirm it fetches data:
+
+```bash
+python3 screener.py
+```
+
+- Generate a Gemini decision locally (this requires GEMINI_API_KEY):
+
+```bash
+python3 gemini_screen.py
+```
+
+- If you want to inspect order sizing without placing orders, ensure BYBIT_API_KEY/SECRET are empty (order.py will abort with a helpful message). You can also run order.py interactively which asks for confirmation before placing an order:
+
+```bash
+python3 order.py
+# answer `n` to decline placement if you're uncertain
+```
+
+6. Run the looper (safe checks first)
+
+- Final checklist before starting looper:
+  - config.py has correct keys and small ORDER_SIZE_USD for testing
+  - You understand this system may place live leverage orders when keys are present
+
+Start the looper:
+
+```bash
+python3 looper.py
+```
+
+- The looper prints cycle info every run and will either run `pm.py` (if an active position exists) or the SGSO flow (screener → gemini → order).
+- Stop the looper with Ctrl+C.
+
+7. Monitor files & logs
+
+- screener_output.json — latest screener output
+- gemini_decision.json — latest Gemini trade decision
+- last_order.json — last placed order details
+- gate_skip_log.csv — screening gate skip history
+- pm_history.csv — position manager records
+
+Safety tips for beginners
+- Use tiny ORDER_SIZE_USD values (e.g., 0.21 USDT) for testing.
+- Consider running with no Bybit keys or with testnet before any live funds are involved.
+- Read the code in `order.py` and `pm.py` to understand how orders, leverage, and DCA tiers are placed.
+
 Files produced / logs
 - screener_output.json — top candidates
 - gemini_decision.json — chosen trade + params from Gemini
@@ -107,5 +196,3 @@ Troubleshooting
 
 Disclaimer
 This code is for educational / research use. It executes leveraged trades and intentionally omits stop-loss orders. You are fully responsible for live trading risk. Test thoroughly on testnet or with tiny capital before any live deployment.
-
-Want me to commit this README.md to the repository (replace the existing file)? I inspected the relevant modules to produce this concise summary and can push the change if you want.
