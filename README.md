@@ -1,135 +1,104 @@
-# BTB-G v1 — High-Frequency Scalper (SGSO / PM)
-
-> Branch: more-modular-arch — README updated to match the refactor into modular components and the exact files present on this branch.
-
-TL;DR
-- Autonomous 15-minute scalper for Bybit that alternates between:
-  - SGSO flow when there are no active positions: screener → gemini_screen → order (auto).
-  - PM (position manager) when there are active positions: pm.execute_strategy() manages DCA tiers and standalone TPs.
-- This branch splits shared logic into modules (exchange.py, indicators.py) and provides a simple dashboard (main.py). Orders are intentionally placed without stop-loss (No-SL); pm.py provides risk management via DCA and partial TPs. This is high-risk — read Safety below.
-
-Contents
-- Overview
-- Branch changes (more-modular-arch)
-- Architecture & runtime flow
-- Files & key modules
-- Configuration
-- Running (individual modules + dashboard + looper)
-- Testing on Bybit testnet
-- Artifacts produced / logs
-- Safety & troubleshooting
-
-Overview
-This repository implements a micro-scalping bot with two coordinated behaviours:
-1. SGSO (single-coin, single-direction scalp): screen markets, pick one coin and direction using Gemini, and place a limit entry with dynamic leverage.
-2. PM (position manager): when a leveraged position exists, monitor and manage it with tight DCA safety tiers and standalone reduce-only TP orders.
-
-Branch changes (more-modular-arch)
-- Shared utilities factored into modules:
-  - exchange.py — Bybit HTTP helpers with retries and defensive parsing.
-  - indicators.py — shared technical indicator implementations (EMA, ATR, RSI, ADX, Bollinger, VWAP, etc.).
-- A small interactive dashboard: main.py exposes menu-driven entry points to run the full flow or individual modules.
-- Top-level scripts remain callable directly and also import the shared modules for clearer separation and testability.
-
-Architecture & runtime flow
-- looper.py runs every 15 minutes:
-  - Creates a fresh Bybit HTTP session each cycle to avoid stale connections.
-  - Checks for any active USDT-settled linear position.
-  - If active: calls `pm.execute_strategy()` to audit and manage that position (grid updates, standalone TP placement, emergency exit).
-  - If no active position: runs SGSO flow — `screener.run()` → `gemini_screen.run()` → `order.run(auto=True)`.
-- order.run() cancels open orders on other symbols before placing a new order (keeps single-symbol focus per cycle).
-
-Files & key modules (top-level)
-- README.md — you are reading it.
-- config.py.example — copy to `config.py` and populate secrets/settings.
-- main.py — Dashboard / menu; can run full or partial workflows and provides an auto-order mode.
-- looper.py — 15-minute autonomous orchestration.
-- screener.py — Multi-gate screener: liquidity, ATR volatility, ADX trend clarity, composite scoring. Writes `screener_output.json` and appends gate failures to `gate_skip_log.csv`.
-- gemini_screen.py — Enrichment + 2-step Gemini decision flow: (1) choose coin + direction + thesis, (2) compute entry/tp/leverage. Writes `gemini_decision.json`. Falls back to ATR-based algorithmic parameters if Gemini output invalid.
-- order.py — Reads `gemini_decision.json`, syncs leverage on exchange, enforces Bybit min order value (≈5 USDT) by auto-scaling tiny positions, and places limit orders without SL. Writes `last_order.json`. Use `order.run(auto=True)` for looper mode.
-- pm.py — Autonomous position manager. Audits one active position per run, consults Gemini (with retry/backoff) for HOLD / REPLACE_GRID / CRITICAL_EXIT decisions, deploys DCA tiers and standalone reduce-only TP orders, and logs actions to `pm_history.csv`. IMPORTANT: pm.py requires `GEMINI_API_KEY` and will raise at import if missing.
-- exchange.py — Shared Bybit HTTP wrapper functions with retries used by other modules.
-- indicators.py — Shared TA helpers used across scripts.
-
-Configuration
-1. Copy `config.py.example` → `config.py` and never commit secrets.
-2. Required keys/settings:
-   - BYBIT_API_KEY, BYBIT_API_SECRET (or API_KEY/API_SECRET fallbacks used by some modules)
-   - GEMINI_API_KEY (required by pm.py; gemini_screen will use it for full LLM operation)
-   - ORDER_SIZE_USD — margin per unit trade (small for testing, e.g., 0.21)
-   - LEVERAGE — optional fallback leverage
-3. Note: pm.py will raise ValueError at import if GEMINI_API_KEY is not set — do not run pm.py without populating this key or modify the code if you want to disable Gemini usage.
-
-Requirements
-- Python 3.8+
-- pip install:
-  - requests
-  - pybit (pybit.unified_trading)
-- Standard library: json, math, time, csv, os, datetime
-
-Running (examples)
-- Use the dashboard to run steps interactively:
-
+# 🚀 BTB-G v1 — AI-Powered High-Frequency Scalper (Bybit + Gemini)
+BTB-G v1 is a modular, autonomous micro-scalping trading bot designed for Bybit. It integrates technical analysis with **Google's Gemini AI** to scout micro-scalping opportunities, dynamically calculate execution parameters, and autonomously manage active positions using dynamic DCA (Dollar Cost Averaging) safety grids.
+⚠️ **WARNING:** This bot employs an aggressive **No-SL (Stop Loss)** entry strategy and uses high leverage. Risk management is handled entirely by the autonomous Position Manager (pm.py) via DCA tiers and partial Take Profits. **Use at your own risk.**
+## 📖 Table of Contents
+ * Overview & Architecture
+ * Key Features
+ * Prerequisites & Installation
+ * Configuration
+ * How to Run
+ * Project Structure & Modules
+ * Generated Artifacts
+ * Disclaimer
+## 🧠 Overview & Architecture
+The bot operates on a **15-minute autonomous loop** (looper.py), alternating between two core states based on your Bybit account status:
+ 1. **The SGSO Flow (No Active Positions):**
+   * **Screener:** Scans the market using multi-gate filters (Liquidity, Volatility, Trend).
+   * **Gemini Screen:** Feeds the top candidates and market data (RSI, ATR, VWAP, Bollinger Bands) to the Gemini AI to select the absolute best candidate, direction, entry, take-profit (TP), and dynamic leverage.
+   * **Order:** Automatically places the calculated limit orders on Bybit.
+ 2. **The Position Manager (Active Position Exists):**
+   * **Audit:** Monitors open leveraged positions.
+   * **Gemini Risk Engine:** Consults the AI to evaluate the current market structure against the open position.
+   * **Action:** Dynamically places or adjusts a safety DCA ladder (up to 3 tiers) and standalone reduce-only TP orders. It can also trigger a CRITICAL_EXIT market close if the AI deems the market structure irreversibly broken.
+## ✨ Key Features
+ * **AI-Driven Decisions:** Uses gemini-3.1-flash-lite to interpret complex technical indicators (ADX, ATR, RSI, VWAP) and generate human-like trading theses.
+ * **Smart Position Management (PM):** Never leaves a trade naked. Automatically constructs structured DCA safety grids and partial staggered take-profits.
+ * **Multi-Gate Screener:** Filters out choppy or illiquid markets based on real-time BTC regime checks, orderbook depth, and volume spikes.
+ * **Micro-Scalping Math:** Calculates exact leverage required to achieve 30%-40% Returns on Margin (RoM) based on minute price movements.
+ * **Unified Dashboard:** An interactive CLI (main.py) to run partial workflows, manual confirmations, or full autonomous loops.
+## 🛠 Prerequisites & Installation
+ 1. **Python:** Requires Python 3.8 or higher.
+ 2. **Install Dependencies:**
+   ```bash
+   pip install requests pybit
+   
+   ```
+## ⚙️ Configuration
+You must set up your API credentials before running the bot.
+ 1. Copy the example configuration file:
+   ```bash
+   cp config.py.example config.py
+   
+   ```
+ 2. Open config.py and add your keys:
+   ```python
+   # Bybit API Keys (Ensure you have Unified Trading Account enabled)
+   BYBIT_API_KEY    = "your_bybit_api_key"
+   BYBIT_API_SECRET = "your_bybit_api_secret"
+   
+   # Google Gemini API Key
+   GEMINI_API_KEY = "your_gemini_api_key"
+   
+   # Trading settings
+   LEVERAGE       = 25     # Fallback leverage
+   ORDER_SIZE_USD = 1.0    # Margin allocated per trade/tier in USD
+   ACCOUNT_SIZE   = 100    # Total account size in USD
+   
+   ```
+*Note: The bot uses Bybit's HTTP(testnet=False) by default. To test without real funds, change this flag to True in looper.py, order.py, pm.py, and main.py, and provide Bybit Testnet keys.*
+## 🚀 How to Run
+### 1. Interactive Dashboard (Recommended)
+The easiest way to interact with the bot is through the central dashboard.
 ```bash
 python3 main.py
+
 ```
-
-- Screener only:
-
-```bash
-python3 screener.py
-```
-
-- Gemini decision (consumes screener_output.json):
-
-```bash
-python3 gemini_screen.py
-```
-
-- Place an order interactively (reads gemini_decision.json):
-
-```bash
-python3 order.py
-# Interactive mode will ask for confirmation; looper uses order.run(auto=True).
-```
-
-- Manually run position manager (requires GEMINI_API_KEY and Bybit API keys):
-
-```bash
-python3 pm.py
-```
-
-- Autonomous operation (looper — full SGSO/PM orchestration):
-
+From here, you can trigger individual modules (Screener, Gemini, Orders) or start automated workflows with or without manual confirmation prompts.
+### 2. Fully Autonomous Looper
+To run the bot in the background continuously (checks every 15 minutes):
 ```bash
 python3 looper.py
+
 ```
+### 3. Standalone Modules
+You can run any part of the pipeline independently for testing:
+```bash
+python3 screener.py        # Generates top coin candidates
+python3 gemini_screen.py   # AI selection (requires screener output)
+python3 order.py           # Places the order
+python3 pm.py              # Manages open trades (Risk Engine)
 
-Testing on Bybit testnet
-- Bybit API calls use `HTTP(testnet=False)` by default. To use testnet:
-  - Edit the `HTTP(testnet=False, ...)` calls in `looper.py`, `order.py`, `pm.py`, and `main.py` to `HTTP(testnet=True, ...)` and supply testnet API keys; or
-  - Wrap pybit HTTP instantiation in a small helper that reads a TESTNET flag from `config.py` or environment variables (recommended for flexible testing).
-
-Artifacts produced / logs
-- screener_output.json — latest screener candidates
-- gemini_decision.json — last Gemini trade decision
-- last_order.json — last placed order receipt
-- gate_skip_log.csv — screening gate skip history
-- pm_history.csv — position manager actions & risk adjustments
-- Console logs printed during runs
-
-Safety notes & important runtime behavior
-- No stop loss: Orders placed by gemini_screen/order intentionally omit SL. pm.py uses DCA + partial TPs to manage risk. This is an aggressive strategy and can lose the entire account — use only with extreme caution.
-- High leverage: Gemini may compute leverage between 10x and 100x (clamped). Leverage is dangerous — test thoroughly.
-- pm.py requires GEMINI_API_KEY and will raise if missing — do not run pm.py without that key unless you modify the module.
-- Order cancellation: order.run() cancels open orders on other symbols before placing the new order (intentional cleanup to keep single-symbol focus each cycle).
-- pm.py manages a single active position per cycle; additional positions are reported but not fully managed in the same run.
-- Bybit min order value (≈5 USDT) is enforced; code auto-scales tiny position values to avoid rejections.
-
-Troubleshooting
-- Missing keys: scripts will print/raise errors when API keys are missing — check `config.py`.
-- Gemini failures: gemini_screen.py uses fallbacks; pm.py uses exponential backoff and will fallback to HOLD on repeated failures.
-- Network/API errors: watch console output and CSV logs (`gate_skip_log.csv`, `pm_history.csv`).
-
-DISCLAIMER
-This code is for educational / research use only. It executes leveraged trades and intentionally omits stop-loss orders. You are fully responsible for live trading risk. Test thoroughly on Bybit testnet or with very small amounts before committing real funds.
+```
+## 📂 Project Structure & Modules
+ * **main.py**: Interactive CLI dashboard.
+ * **looper.py**: The 15-minute cron-style loop orchestrating SGSO and PM modes.
+ * **screener.py**: Filters Bybit linear markets via 3 gates (Liquidity, Volatility, Trend).
+ * **gemini_screen.py**: The AI "brain" that analyzes screener output and formulates the trade setup.
+ * **order.py**: Execution engine. Calculates Bybit lot sizes, enforces minimum order values ($5 USDT), and manages exchange leverage syncing.
+ * **pm.py**: Position Grid Manager. Handles DCA limit ladders, standalone TP placements, and emergency exits.
+ * **indicators.py**: Shared TA logic (RSI, ATR, ADX, Bollinger Bands, VWAP).
+ * **exchange.py**: Defensive Bybit API wrappers featuring exponential backoff and error handling.
+ * **config.py**: Local configuration file containing sensitive API keys (Ignored in git).
+## 📄 Generated Artifacts
+During execution, the bot generates several JSON and CSV artifacts to track state and maintain logs:
+ * screener_output.json: The latest candidates passing the screener gates.
+ * gemini_decision.json: The active trade parameters proposed by the AI.
+ * last_order.json: Receipt of the most recently placed order.
+ * gate_skip_log.csv: Historical log of coins that failed screener conditions.
+ * pm_history.csv: Audit trail of position management actions (DCA deployments, TP targets, emergency closes).
+## 🛑 Disclaimer
+**This software is for educational and research purposes only.**
+It executes highly leveraged trades on real financial markets and relies heavily on experimental Large Language Models (LLMs) to make financial decisions. The strategy intentionally **omits traditional stop-loss orders**, risking total account liquidation if the Position Manager fails or API connectivity drops.
+ * **Never run this bot with funds you cannot afford to lose.**
+ * **Always test on the Bybit Testnet first.**
+ * The authors and contributors assume no liability for financial losses incurred by using this software.
