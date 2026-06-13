@@ -10,10 +10,8 @@ Run standalone:
     python3 screener.py
 """
 
-import requests
 import json
 import time
-import math
 import csv
 import os
 from datetime import datetime, timezone
@@ -29,7 +27,6 @@ MAX_ATR_PCT         = 4.5          # raised from 3.0 — recovers high-momentum 
 MIN_ADX_15M         = 18           # relaxed from 25 — fewer coins killed by lagging ADX
 MIN_ADX_1H          = 15           # relaxed from 20
 TOP_N               = 5
-BASE_URL            = "https://api.bybit.com"
 SKIP_LOG            = "gate_skip_log.csv"
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -139,6 +136,7 @@ def gate1_liquidity(symbol, volume_24h):
 
         return True, "ok"
     except Exception as e:
+        print(f"    ⚠️  {symbol} gate1 API error: {e}")
         return False, str(e)
 
 
@@ -172,52 +170,92 @@ def gate3_trend(adx_15, adx_1h):
 def composite_score(adx_15, vol_spike, bb_intensity, rsi, adx_5m=None):
     """
     Normalized weighted score 0-1.
-    ADX 0.25 | Volume spike 0.20 | BB squeeze 0.20 | RSI neutrality 0.15 | 5m momentum 0.20
-    5m ADX is a bonus signal: contributes up to 0.20 when available.
+    Base weights (no 5m data): ADX 0.30 | Volume spike 0.25 | BB squeeze 0.25 | RSI neutrality 0.20
+    With 5m ADX: weights scale down proportionally to make room for a 0.20 bonus, keeping total = 1.0.
     """
-    # ADX: normalize 18-60 → 0-1 (adjusted for new lower threshold)
-    adx_norm = min(max((adx_15 - 18) / 42, 0), 1) if adx_15 else 0
-
+    # ADX: normalize 18-60 → 0-1
+    adx_norm    = min(max((adx_15 - 18) / 42, 0), 1) if adx_15 else 0
     # Volume spike: normalize 1-5x → 0-1
-    vol_norm = min(max((vol_spike - 1) / 4, 0), 1) if vol_spike else 0
-
+    vol_norm    = min(max((vol_spike - 1) / 4, 0), 1) if vol_spike else 0
     # BB squeeze intensity already 0-1
-    bb_norm = bb_intensity
-
+    bb_norm     = bb_intensity
     # RSI neutrality: closer to 50 = more room to move = better
-    rsi_norm = max(0, 1 - abs(rsi - 50) / 50) if rsi else 0
-
+    rsi_norm    = max(0, 1 - abs(rsi - 50) / 50) if rsi else 0
     # 5m momentum: ADX on 5m adds short-term conviction; normalize 15-50 → 0-1
     adx_5m_norm = min(max((adx_5m - 15) / 35, 0), 1) if adx_5m else 0
 
-    score = (
-        adx_norm     * 0.25 +
-        vol_norm     * 0.20 +
-        bb_norm      * 0.20 +
-        rsi_norm     * 0.15 +
-        adx_5m_norm  * 0.20
-    )
+    if adx_5m_norm > 0:
+        # 5m data available: scale base weights to 0.80, add 5m at 0.20 → total = 1.0
+        score = (
+            adx_norm    * 0.24 +
+            vol_norm    * 0.20 +
+            bb_norm     * 0.20 +
+            rsi_norm    * 0.16 +
+            adx_5m_norm * 0.20
+        )
+    else:
+        # No 5m data: distribute full weight across base signals → total = 1.0
+        score = (
+            adx_norm * 0.35 +
+            vol_norm * 0.25 +
+            bb_norm  * 0.25 +
+            rsi_norm * 0.15
+        )
     return round(score, 4)
 
 
 # ── ANALYZE COIN ──────────────────────────────────────────────────────────────
 
 def analyze_coin(symbol):
-    c15 = exchange.get_klines(symbol, "15", limit=120)
-    c1h = exchange.get_klines(symbol, "60", limit=100)
-    c5m = exchange.get_klines(symbol, "5",  limit=60)   # 5m for scoring bonus
+    # ── Fetch 15m first — needed for gate 2 (ATR) ─────────────────────────
+    try:
+        c15 = exchange.get_klines(symbol, "15", limit=120)
+    except Exception as e:
+        print(f"    ⚠️  {symbol} kline fetch failed (15m): {e}")
+        return None, "api_error"
 
-    if len(c15) < 60 or len(c1h) < 30:
+    if len(c15) < 60:
         return None, "insufficient_data"
 
     closes_15 = [c["close"] for c in c15]
-    closes_1h = [c["close"] for c in c1h]
-    close = closes_15[-1]
+    close     = closes_15[-1]
+    atr_15    = indicators.calc_atr(c15)
 
-    atr_15   = indicators.calc_atr(c15)
+    # Gate 2: volatility — bail before fetching 1h/5m if ATR is out of range
+    ok, atr_result = gate2_volatility(atr_15, close)
+    if not ok:
+        log_skip(symbol, "gate2", atr_result)
+        return None, "gate2"
+
+    # ── Now fetch 1h (needed for gate 3 ADX) and 5m (scoring bonus) ───────
+    try:
+        c1h = exchange.get_klines(symbol, "60", limit=100)
+    except Exception as e:
+        print(f"    ⚠️  {symbol} kline fetch failed (1h): {e}")
+        return None, "api_error"
+
+    try:
+        c5m = exchange.get_klines(symbol, "5", limit=60)
+    except Exception as e:
+        print(f"    ⚠️  {symbol} kline fetch failed (5m): {e}")
+        c5m = []  # 5m is scoring-only — degrade gracefully rather than skip coin
+
+    if len(c1h) < 30:
+        return None, "insufficient_data"
+
+    closes_1h = [c["close"] for c in c1h]
+
     adx_15   = indicators.calc_adx(c15)
     adx_1h   = indicators.calc_adx(c1h)
-    adx_5m   = indicators.calc_adx(c5m)   # 5m ADX — scoring bonus only, not a gate
+
+    # Gate 3: trend clarity
+    ok, adx_result = gate3_trend(adx_15, adx_1h)
+    if not ok:
+        log_skip(symbol, "gate3", adx_result)
+        return None, "gate3"
+
+    # ── Passed all gates — compute remaining indicators for scoring/output ─
+    adx_5m   = indicators.calc_adx(c5m)
     rsi_15   = indicators.calc_rsi(closes_15)
     rsi_1h   = indicators.calc_rsi(closes_1h)
     ema9_15  = indicators.calc_ema(closes_15, 9)
@@ -226,21 +264,9 @@ def analyze_coin(symbol):
     ema50_1h = indicators.calc_ema(closes_1h, 50)
     vwap     = indicators.calc_vwap(c15)
     bb_mid, bb_upper, bb_lower = indicators.calc_bollinger(closes_15)
-    bb_int   = indicators.bb_squeeze_intensity(closes_15)
+    bb_int    = indicators.bb_squeeze_intensity(closes_15)
     vol_spike = indicators.calc_volume_spike(c15)
     s_highs, s_lows = indicators.swing_levels(c15)
-
-    # Gate 2: volatility
-    ok, atr_result = gate2_volatility(atr_15, close)
-    if not ok:
-        log_skip(symbol, "gate2", atr_result)
-        return None, "gate2"
-
-    # Gate 3: trend clarity
-    ok, adx_result = gate3_trend(adx_15, adx_1h)
-    if not ok:
-        log_skip(symbol, "gate3", adx_result)
-        return None, "gate3"
 
     score = composite_score(adx_15, vol_spike, bb_int, rsi_15, adx_5m)
 
@@ -299,7 +325,8 @@ def run():
     print(f"    {len(tickers)} total → {len(candidates)} passed volume pre-filter")
 
     results = []
-    gate1_fail = gate2_fail = gate3_fail = 0
+    gate1_fail = gate2_fail = gate3_fail = gate_data_fail = 0
+    passed_gate1 = 0
 
     print(f"    Running 3-gate filter + scoring …\n")
 
@@ -311,19 +338,26 @@ def run():
             if not ok:
                 gate1_fail += 1
                 log_skip(symbol, "gate1", reason)
+                time.sleep(0.05)
                 continue
 
+            passed_gate1 += 1
             coin, fail_reason = analyze_coin(symbol)
             if coin is None:
                 if fail_reason == "gate2":
                     gate2_fail += 1
                 elif fail_reason == "gate3":
                     gate3_fail += 1
+                else:
+                    gate_data_fail += 1
+                    log_skip(symbol, "data", fail_reason)
+                time.sleep(0.05)
                 continue
 
             results.append(coin)
-            time.sleep(0.1)
-        except Exception:
+            time.sleep(0.05)
+        except Exception as e:
+            print(f"    ❌  {symbol} unexpected error: {e}")
             continue
 
     results.sort(key=lambda x: x["score"], reverse=True)
@@ -332,9 +366,9 @@ def run():
     passed = len(results)
     print(f"  Gate results:")
     print(f"    Passed volume  : {len(candidates)}")
-    print(f"    Passed Gate 1  : {len(candidates) - gate1_fail}")
-    print(f"    Passed Gate 2  : {len(candidates) - gate1_fail - gate2_fail}")
-    print(f"    Passed Gate 3  : {len(candidates) - gate1_fail - gate2_fail - gate3_fail}")
+    print(f"    Passed Gate 1  : {passed_gate1}")
+    print(f"    Passed Gate 2  : {passed_gate1 - gate2_fail - gate_data_fail}")
+    print(f"    Passed Gate 3  : {passed_gate1 - gate2_fail - gate_data_fail - gate3_fail}")
     print(f"    Passed all gates: {passed}")
     print()
 

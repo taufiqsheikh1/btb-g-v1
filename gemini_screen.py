@@ -113,10 +113,10 @@ def parse_json(text):
 def enrich_coin(coin):
     symbol = coin["symbol"]
     try:
-        ob     = get_orderbook(symbol)
-        ticker = get_ticker(symbol)
-        trades = get_recent_trades(symbol)
-        c5m    = get_klines(symbol, "5", limit=24)
+        ob     = exchange.get_orderbook(symbol)
+        ticker = exchange.get_ticker(symbol)
+        trades = exchange.get_recent_trades(symbol)
+        c5m    = exchange.get_klines(symbol, "5", limit=24)
 
         bid_vol = sum(float(b[1]) for b in ob.get("b", [])[:10])
         ask_vol = sum(float(a[1]) for a in ob.get("a", [])[:10])
@@ -424,3 +424,4 @@ def run():
 
 if __name__ == "__main__":
     run()
+
