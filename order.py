@@ -11,7 +11,7 @@ Run standalone:
 
 import json
 import math
-from datetime import datetime
+from datetime import datetime, timezone
 from pybit.unified_trading import HTTP
 import config
 
@@ -180,7 +180,23 @@ def run(auto=False):
     qty_str = format_qty(qty, qty_step)
 
     side = "Buy" if direction == "LONG" else "Sell"
-    position_idx = 1 if direction == "LONG" else 2  # Hedge Mode indices
+
+    # Determine position mode (Hedge Mode vs One-Way Mode) dynamically
+    position_idx = 0
+    try:
+        pos_info = session.get_positions(category="linear", symbol=symbol)
+        pos_list = pos_info.get("result", {}).get("list", [])
+        # In Hedge Mode, Bybit returns 2 positions for the symbol (one Buy, one Sell)
+        if len(pos_list) > 1:
+            position_idx = 1 if direction == "LONG" else 2
+            print(f"    ℹ️  Hedge Mode detected. Using positionIdx={position_idx}")
+        else:
+            position_idx = 0
+            print(f"    ℹ️  One-Way Mode detected. Using positionIdx=0")
+    except Exception as e:
+        # Fallback to hedge mode assumption if query fails
+        position_idx = 1 if direction == "LONG" else 2
+        print(f"    ⚠️  Failed to query position mode: {e}. Defaulting to Hedge Mode idx={position_idx}")
 
     print(f"\n📋  Order Summary (High-Frequency Scalper Mode)")
     print(f"{'─'*40}")
@@ -230,7 +246,7 @@ def run(auto=False):
         print(f"    Order ID : {order_id}")
 
         last_order = {
-            "timestamp": datetime.utcnow().isoformat(),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
             "order_id":  order_id,
             "symbol":    symbol,
             "direction": direction,

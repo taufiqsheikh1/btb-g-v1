@@ -14,142 +14,32 @@ import time
 import math
 from datetime import datetime, timezone
 import config
+import indicators
+import exchange
 
 BASE_URL   = "https://api.bybit.com"
 GEMINI_URL = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent?key={config.GEMINI_API_KEY}"
 ORDER_SIZE_USD = getattr(config, "ORDER_SIZE_USD", 1)
 ACCOUNT_SIZE   = getattr(config, "ACCOUNT_SIZE", 100)
 MIN_RR         = 1.8
-
-
-# ── BYBIT HELPERS ─────────────────────────────────────────────────────────────
-
-def get_klines(symbol, interval, limit=50):
-    r = requests.get(f"{BASE_URL}/v5/market/kline", params={
-        "category": "linear", "symbol": symbol,
-        "interval": interval, "limit": limit,
-    }, timeout=10)
-    raw = r.json()["result"]["list"]
-    candles = []
-    for row in reversed(raw):
-        candles.append({
-            "time": int(row[0]), "open": float(row[1]),
-            "high": float(row[2]), "low": float(row[3]),
-            "close": float(row[4]), "volume": float(row[5]),
-        })
-    return candles
-
-
-def get_orderbook(symbol, limit=20):
-    r = requests.get(f"{BASE_URL}/v5/market/orderbook", params={
-        "category": "linear", "symbol": symbol, "limit": limit,
-    }, timeout=10)
-    return r.json()["result"]
-
-
-def get_ticker(symbol):
-    r = requests.get(f"{BASE_URL}/v5/market/tickers", params={
-        "category": "linear", "symbol": symbol,
-    }, timeout=10)
-    return r.json()["result"]["list"][0]
-
-
-def get_recent_trades(symbol, limit=30):
-    r = requests.get(f"{BASE_URL}/v5/market/recent-trade", params={
-        "category": "linear", "symbol": symbol, "limit": limit,
-    }, timeout=10)
-    return r.json()["result"]["list"]
-
-
-# ── FRESH INDICATORS ──────────────────────────────────────────────────────────
-
-def calc_ema(values, period):
-    if len(values) < period:
-        return None
-    k = 2 / (period + 1)
-    ema = sum(values[:period]) / period
-    for v in values[period:]:
-        ema = v * k + ema * (1 - k)
-    return ema
-
-
-def calc_rsi(closes, period=14):
-    if len(closes) < period + 1:
-        return None
-    gains, losses = [], []
-    for i in range(1, period + 1):
-        d = closes[i] - closes[i - 1]
-        gains.append(max(d, 0))
-        losses.append(max(-d, 0))
-    ag = sum(gains) / period
-    al = sum(losses) / period
-    for i in range(period + 1, len(closes)):
-        d = closes[i] - closes[i - 1]
-        ag = (ag * (period - 1) + max(d, 0)) / period
-        al = (al * (period - 1) + max(-d, 0)) / period
-    if al == 0:
-        return 100.0
-    return round(100 - (100 / (1 + ag / al)), 2)
-
-
-def calc_atr(candles, period=14):
-    if len(candles) < period + 1:
-        return None
-    trs = []
-    for i in range(1, len(candles)):
-        h, l, pc = candles[i]["high"], candles[i]["low"], candles[i-1]["close"]
-        trs.append(max(h - l, abs(h - pc), abs(l - pc)))
-    atr = sum(trs[:period]) / period
-    for tr in trs[period:]:
-        atr = (atr * (period - 1) + tr) / period
-    return atr
-
-
-def calc_vwap(candles):
-    slice_ = candles[-50:]
-    total_pv = sum(((c["high"] + c["low"] + c["close"]) / 3) * c["volume"] for c in slice_)
-    total_v  = sum(c["volume"] for c in slice_)
-    return total_pv / total_v if total_v > 0 else None
-
-
-def calc_bollinger(closes, period=20):
-    if len(closes) < period:
-        return None, None, None
-    slice_ = closes[-period:]
-    mid = sum(slice_) / period
-    std = math.sqrt(sum((x - mid) ** 2 for x in slice_) / period)
-    return mid, mid + 2 * std, mid - 2 * std
-
-
-def swing_levels(candles, lookback=50):
-    candles = candles[-lookback:]
-    highs, lows = [], []
-    for i in range(2, len(candles) - 2):
-        if candles[i]["high"] > candles[i-1]["high"] and candles[i]["high"] > candles[i+1]["high"]:
-            highs.append(round(candles[i]["high"], 8))
-        if candles[i]["low"] < candles[i-1]["low"] and candles[i]["low"] < candles[i+1]["low"]:
-            lows.append(round(candles[i]["low"], 8))
-    return highs[-3:], lows[-3:]
-
-
 def get_fresh_indicators(symbol):
-    c15 = get_klines(symbol, "15", limit=100)
-    c1h = get_klines(symbol, "60", limit=100)
+    c15 = exchange.get_klines(symbol, "15", limit=100)
+    c1h = exchange.get_klines(symbol, "60", limit=100)
 
     closes_15 = [c["close"] for c in c15]
     closes_1h = [c["close"] for c in c1h]
     close = closes_15[-1]
 
-    atr      = calc_atr(c15)
-    rsi_15   = calc_rsi(closes_15)
-    rsi_1h   = calc_rsi(closes_1h)
-    ema9_15  = calc_ema(closes_15, 9)
-    ema21_15 = calc_ema(closes_15, 21)
-    ema20_1h = calc_ema(closes_1h, 20)
-    ema50_1h = calc_ema(closes_1h, 50)
-    vwap     = calc_vwap(c15)
-    bb_mid, bb_upper, bb_lower = calc_bollinger(closes_15)
-    s_highs, s_lows = swing_levels(c15)
+    atr      = indicators.calc_atr(c15)
+    rsi_15   = indicators.calc_rsi(closes_15)
+    rsi_1h   = indicators.calc_rsi(closes_1h)
+    ema9_15  = indicators.calc_ema(closes_15, 9)
+    ema21_15 = indicators.calc_ema(closes_15, 21)
+    ema20_1h = indicators.calc_ema(closes_1h, 20)
+    ema50_1h = indicators.calc_ema(closes_1h, 50)
+    vwap     = indicators.calc_vwap(c15)
+    bb_mid, bb_upper, bb_lower = indicators.calc_bollinger(closes_15)
+    s_highs, s_lows = indicators.swing_levels(c15)
 
     atr_pct = round(atr / close * 100, 4) if atr and close else None
 
@@ -172,38 +62,41 @@ def get_fresh_indicators(symbol):
         "candles_15m": c15,
     }
 
-
 # ── GEMINI ────────────────────────────────────────────────────────────────────
 
-def ask_gemini(prompt, temperature=0.2):
+def ask_gemini(prompt, temperature=0.2, retries=3):
     body = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {"temperature": temperature},
     }
-    try:
-        r = requests.post(GEMINI_URL, json=body, timeout=30)
-    except requests.exceptions.Timeout:
-        raise Exception("Gemini API timeout (>30s) — check connectivity")
-    except requests.exceptions.ConnectionError as e:
-        raise Exception(f"Gemini API connection error: {e}")
-
-    if r.status_code != 200:
+    
+    delays = [2, 4, 8]  # modest retries to avoid rate limits
+    for attempt in range(retries):
         try:
-            err_body = r.json()
-            err_msg  = err_body.get("error", {}).get("message", r.text[:300])
-            err_code = err_body.get("error", {}).get("code", r.status_code)
-        except Exception:
-            err_msg  = r.text[:300]
-            err_code = r.status_code
-        raise Exception(f"Gemini API error {r.status_code} (code={err_code}): {err_msg}")
-
-    data = r.json()
-    candidates = data.get("candidates", [])
-    if not candidates:
-        finish = data.get("promptFeedback", {}).get("blockReason", "unknown")
-        raise Exception(f"Gemini returned no candidates — blocked: {finish}")
-
-    return candidates[0]["content"]["parts"][0]["text"].strip()
+            r = requests.post(GEMINI_URL, json=body, timeout=30)
+            if r.status_code == 200:
+                data = r.json()
+                candidates = data.get("candidates", [])
+                if not candidates:
+                    finish = data.get("promptFeedback", {}).get("blockReason", "unknown")
+                    raise Exception(f"Gemini returned no candidates — blocked: {finish}")
+                return candidates[0]["content"]["parts"][0]["text"].strip()
+            elif r.status_code == 429:
+                print(f"  ⚠️ Gemini rate limit (429). Retrying in {delays[attempt]}s...")
+            else:
+                try:
+                    err_body = r.json()
+                    err_msg  = err_body.get("error", {}).get("message", r.text[:300])
+                except Exception:
+                    err_msg  = r.text[:300]
+                print(f"  ⚠️ Gemini API error {r.status_code}: {err_msg}. Retrying...")
+        except Exception as e:
+            print(f"  ⚠️ Gemini attempt {attempt + 1} failed: {e}")
+        
+        if attempt < retries - 1:
+            time.sleep(delays[attempt])
+            
+    raise RuntimeError("Gemini API unresponsive or rate-limited after multiple retries.")
 
 
 def parse_json(text):
@@ -474,6 +367,20 @@ def run():
 
     # ── Clamp leverage ─────────────────────────────────────────────────────────
     leverage = max(10, min(100, leverage))
+
+    # ── Confidence threshold check ─────────────────────────────────────────────
+    if confidence < 60:
+        print(f"\n⛔  Trade confidence {confidence}/100 is below the minimum threshold of 60/100. Skipping trade.")
+        decision = {
+            "timestamp":         datetime.now(timezone.utc).isoformat(),
+            "verdict":           "SKIP",
+            "reason":            f"Confidence {confidence}/100 is below minimum threshold of 60/100.",
+            "symbol":            symbol,
+            "confidence":        confidence,
+        }
+        with open("gemini_decision.json", "w") as f:
+            json.dump(decision, f, indent=2)
+        return None
 
     sl = 0.0  # No SL — managed externally
 

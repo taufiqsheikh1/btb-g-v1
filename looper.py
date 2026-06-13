@@ -47,22 +47,20 @@ def has_active_position(session):
     """
     Returns True if there is at least one open linear position with a non-zero size.
     Checks all USDT-settled linear perpetual positions.
+    Raises exception on API failure so the loop caller can handle it defensively.
     """
-    try:
-        response = session.get_positions(category="linear", settleCoin="USDT")
-        positions = response.get("result", {}).get("list", [])
-        for pos in positions:
-            size = float(pos.get("size", 0))
-            if size > 0:
-                symbol = pos.get("symbol", "?")
-                side   = pos.get("side", "?")
-                print(f"    📌  Active position detected: {symbol} {side} | size={size}")
-                return True
-        return False
-    except Exception as e:
-        print(f"    ⚠️  Could not fetch positions: {e}")
-        # Fail safe — treat as no position so the loop can keep running
-        return False
+    response = session.get_positions(category="linear", settleCoin="USDT")
+    if response.get("retCode", 0) != 0:
+        raise ValueError(f"Bybit error {response.get('retCode')}: {response.get('retMsg')}")
+    positions = response.get("result", {}).get("list", [])
+    for pos in positions:
+        size = float(pos.get("size", 0))
+        if size > 0:
+            symbol = pos.get("symbol", "?")
+            side   = pos.get("side", "?")
+            print(f"    📌  Active position detected: {symbol} {side} | size={size}")
+            return True
+    return False
 
 
 # ── Branch functions ──────────────────────────────────────────────────────────
@@ -157,13 +155,17 @@ def main():
 
         # ── Position check ────────────────────────────────────────────────────
         print(f"\n  🔎  Checking for active positions …")
-        active = has_active_position(session)
-
-        if active:
-            run_pm()
-        else:
-            print(f"    ✅  No active positions found.")
-            run_sgso()
+        try:
+            active = has_active_position(session)
+            if active:
+                run_pm()
+            else:
+                print(f"    ✅  No active positions found.")
+                run_sgso()
+        except Exception as e:
+            print(f"  ❌  Position audit check failed: {e}")
+            traceback.print_exc()
+            print(f"  ⏳  Skipping cycle to protect existing positions. Retrying next cycle.")
 
         # ── Wait for next cycle ───────────────────────────────────────────────
         print(f"\n{'─'*55}")
