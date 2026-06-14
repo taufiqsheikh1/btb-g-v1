@@ -9,3 +9,4 @@ pm_history.csv
 *.json
 *.zip
 gate_skip_log.csv
+__pycache__/
