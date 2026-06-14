@@ -86,3 +86,4 @@ The bot generates several local files to maintain state and provide transparency
  * **Leverage Warning**: High-frequency scalping often utilizes high leverage (up to 100x). Always adhere to the 0.25% margin recommendation.
  * **API Usage**: Gemini API usage may be subject to rate limits. The bot includes exponential backoff logic, but prolonged API outages will pause the bot's ability to create new decisions or adjust DCA grids.
 **Trade at your own risk. Never deploy money you cannot afford to lose. It is highly recommended to test this bot on a Bybit Testnet account before using real funds.**
+
