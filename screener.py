@@ -17,6 +17,7 @@ import os
 from datetime import datetime, timezone
 import exchange
 import indicators
+import analysis
 
 # ── CONFIG ────────────────────────────────────────────────────────────────────
 MIN_VOLUME_24H      = 30_000_000   # $30M
@@ -221,85 +222,59 @@ def analyze_coin(symbol):
     close     = closes_15[-1]
     atr_15    = indicators.calc_atr(c15)
 
-    # Gate 2: volatility — bail before fetching 1h/5m if ATR is out of range
+    # Gate 2: volatility — bail before fetching more data if ATR is out of range
     ok, atr_result = gate2_volatility(atr_15, close)
     if not ok:
         log_skip(symbol, "gate2", atr_result)
         return None, "gate2"
 
-    # ── Now fetch 1h (needed for gate 3 ADX) and 5m (scoring bonus) ───────
+    # ── Gate 2 passed — fetch remaining timeframes and run full snapshot ───
     try:
-        c1h = exchange.get_klines(symbol, "60", limit=100)
+        snap = analysis.build_snapshot(symbol)
     except Exception as e:
-        print(f"    ⚠️  {symbol} kline fetch failed (1h): {e}")
+        print(f"    ⚠️  {symbol} snapshot failed: {e}")
         return None, "api_error"
 
-    try:
-        c5m = exchange.get_klines(symbol, "5", limit=60)
-    except Exception as e:
-        print(f"    ⚠️  {symbol} kline fetch failed (5m): {e}")
-        c5m = []  # 5m is scoring-only — degrade gracefully rather than skip coin
-
-    if len(c1h) < 30:
-        return None, "insufficient_data"
-
-    closes_1h = [c["close"] for c in c1h]
-
-    adx_15   = indicators.calc_adx(c15)
-    adx_1h   = indicators.calc_adx(c1h)
-
     # Gate 3: trend clarity
-    ok, adx_result = gate3_trend(adx_15, adx_1h)
+    ok, adx_result = gate3_trend(snap["adx_15m"], snap["adx_1h"])
     if not ok:
         log_skip(symbol, "gate3", adx_result)
         return None, "gate3"
 
-    # ── Passed all gates — compute remaining indicators for scoring/output ─
-    adx_5m   = indicators.calc_adx(c5m)
-    rsi_15   = indicators.calc_rsi(closes_15)
-    rsi_1h   = indicators.calc_rsi(closes_1h)
-    ema9_15  = indicators.calc_ema(closes_15, 9)
-    ema21_15 = indicators.calc_ema(closes_15, 21)
-    ema20_1h = indicators.calc_ema(closes_1h, 20)
-    ema50_1h = indicators.calc_ema(closes_1h, 50)
-    vwap     = indicators.calc_vwap(c15)
-    bb_mid, bb_upper, bb_lower = indicators.calc_bollinger(closes_15)
-    bb_int    = indicators.bb_squeeze_intensity(closes_15)
-    vol_spike = indicators.calc_volume_spike(c15)
-    s_highs, s_lows = indicators.swing_levels(c15)
-
-    score = composite_score(adx_15, vol_spike, bb_int, rsi_15, adx_5m)
+    score = composite_score(snap["adx_15m"], snap["vol_spike"],
+                            snap["bb_squeeze_intensity"], snap["rsi_15m"],
+                            snap["adx_5m"])
 
     return {
         "symbol":       symbol,
-        "close":        close,
+        "close":        snap["close"],
         "score":        score,
         # Trend
-        "adx_15m":      adx_15,
-        "adx_1h":       adx_1h,
-        "adx_5m":       adx_5m,
+        "adx_15m":      snap["adx_15m"],
+        "adx_1h":       snap["adx_1h"],
+        "adx_5m":       snap["adx_5m"],
         # Momentum
-        "rsi_15m":      rsi_15,
-        "rsi_1h":       rsi_1h,
-        "ema9_15m":     round(ema9_15,  8) if ema9_15  else None,
-        "ema21_15m":    round(ema21_15, 8) if ema21_15 else None,
-        "ema20_1h":     round(ema20_1h, 8) if ema20_1h else None,
-        "ema50_1h":     round(ema50_1h, 8) if ema50_1h else None,
+        "rsi_15m":      snap["rsi_15m"],
+        "rsi_1h":       snap["rsi_1h"],
+        "ema9_15m":     snap["ema9_15m"],
+        "ema21_15m":    snap["ema21_15m"],
+        "ema20_1h":     snap["ema20_1h"],
+        "ema50_1h":     snap["ema50_1h"],
         # Volatility
-        "atr_15m":      round(atr_15, 8) if atr_15 else None,
+        "atr_15m":      snap["atr_15m"],
         "atr_pct":      atr_result,
         # Volume
-        "vol_spike":    vol_spike,
+        "vol_spike":    snap["vol_spike"],
         # BB
-        "bb_upper":     round(bb_upper, 8) if bb_upper else None,
-        "bb_lower":     round(bb_lower, 8) if bb_lower else None,
-        "bb_squeeze_intensity": bb_int,
+        "bb_upper":     snap["bb_upper"],
+        "bb_lower":     snap["bb_lower"],
+        "bb_squeeze_intensity": snap["bb_squeeze_intensity"],
         # VWAP
-        "vwap_15m":     round(vwap, 8) if vwap else None,
-        "above_vwap":   close > vwap if vwap else None,
+        "vwap_15m":     snap["vwap_15m"],
+        "above_vwap":   snap["above_vwap"],
         # Structure
-        "swing_highs":  s_highs,
-        "swing_lows":   s_lows,
+        "swing_highs":  snap["swing_highs"],
+        "swing_lows":   snap["swing_lows"],
     }, "passed"
 
 

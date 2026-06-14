@@ -1,116 +1,34 @@
 """
-gemini_screen.py — Dynamic leverage generator for micro-scalping (No-SL strategy)
-Step 1: Choose top screener candidate & determine direction.
-Step 2: Dynamically calculate a small scalp target and the leverage required to hit 30-40% return.
-No Stop Loss is defined. Outputs gemini_decision.json.
+gemini_screen.py — AI trade selection and execution parameter generator.
+
+Step 1: Enrich top screener candidates with live orderbook/trade data,
+        then ask Gemini to pick the best coin, direction, and thesis.
+Step 2: Fetch a fresh indicator snapshot for the chosen coin, then ask
+        Gemini to calculate precise entry, TP, and leverage.
+
+Outputs gemini_decision.json.
 
 Run standalone:
     python3 gemini_screen.py
 """
 
-import requests
 import json
-import time
-import math
 from datetime import datetime, timezone
 import config
-import indicators
 import exchange
+import analysis
+from gemini import ask_gemini, ask_gemini_structured
 
-BASE_URL   = "https://api.bybit.com"
-GEMINI_URL = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent?key={config.GEMINI_API_KEY}"
 ORDER_SIZE_USD = getattr(config, "ORDER_SIZE_USD", 1)
 ACCOUNT_SIZE   = getattr(config, "ACCOUNT_SIZE", 100)
 MIN_RR         = 1.8
-def get_fresh_indicators(symbol):
-    c15 = exchange.get_klines(symbol, "15", limit=100)
-    c1h = exchange.get_klines(symbol, "60", limit=100)
-
-    closes_15 = [c["close"] for c in c15]
-    closes_1h = [c["close"] for c in c1h]
-    close = closes_15[-1]
-
-    atr      = indicators.calc_atr(c15)
-    rsi_15   = indicators.calc_rsi(closes_15)
-    rsi_1h   = indicators.calc_rsi(closes_1h)
-    ema9_15  = indicators.calc_ema(closes_15, 9)
-    ema21_15 = indicators.calc_ema(closes_15, 21)
-    ema20_1h = indicators.calc_ema(closes_1h, 20)
-    ema50_1h = indicators.calc_ema(closes_1h, 50)
-    vwap     = indicators.calc_vwap(c15)
-    bb_mid, bb_upper, bb_lower = indicators.calc_bollinger(closes_15)
-    s_highs, s_lows = indicators.swing_levels(c15)
-
-    atr_pct = round(atr / close * 100, 4) if atr and close else None
-
-    return {
-        "close":      close,
-        "rsi_15m":    rsi_15,
-        "rsi_1h":     rsi_1h,
-        "ema9_15m":   round(ema9_15,  8) if ema9_15  else None,
-        "ema21_15m":  round(ema21_15, 8) if ema21_15 else None,
-        "ema20_1h":   round(ema20_1h, 8) if ema20_1h else None,
-        "ema50_1h":   round(ema50_1h, 8) if ema50_1h else None,
-        "atr_15m":    round(atr, 8) if atr else None,
-        "atr_pct":    atr_pct,
-        "vwap_15m":   round(vwap, 8) if vwap else None,
-        "above_vwap": close > vwap if vwap else None,
-        "bb_upper":   round(bb_upper, 8) if bb_upper else None,
-        "bb_lower":   round(bb_lower, 8) if bb_lower else None,
-        "swing_highs": s_highs,
-        "swing_lows":  s_lows,
-        "candles_15m": c15,
-    }
-
-# ── GEMINI ────────────────────────────────────────────────────────────────────
-
-def ask_gemini(prompt, temperature=0.2, retries=3):
-    body = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": temperature},
-    }
-    
-    delays = [2, 4, 8]  # modest retries to avoid rate limits
-    for attempt in range(retries):
-        try:
-            r = requests.post(GEMINI_URL, json=body, timeout=30)
-            if r.status_code == 200:
-                data = r.json()
-                candidates = data.get("candidates", [])
-                if not candidates:
-                    finish = data.get("promptFeedback", {}).get("blockReason", "unknown")
-                    raise Exception(f"Gemini returned no candidates — blocked: {finish}")
-                return candidates[0]["content"]["parts"][0]["text"].strip()
-            elif r.status_code == 429:
-                print(f"  ⚠️ Gemini rate limit (429). Retrying in {delays[attempt]}s...")
-            else:
-                try:
-                    err_body = r.json()
-                    err_msg  = err_body.get("error", {}).get("message", r.text[:300])
-                except Exception:
-                    err_msg  = r.text[:300]
-                print(f"  ⚠️ Gemini API error {r.status_code}: {err_msg}. Retrying...")
-        except Exception as e:
-            print(f"  ⚠️ Gemini attempt {attempt + 1} failed: {e}")
-        
-        if attempt < retries - 1:
-            time.sleep(delays[attempt])
-            
-    raise RuntimeError("Gemini API unresponsive or rate-limited after multiple retries.")
-
-
-def parse_json(text):
-    text = text.strip()
-    if "```" in text:
-        text = text.split("```")[1]
-        if text.startswith("json"):
-            text = text[4:]
-    return json.loads(text.strip())
+MIN_CONFIDENCE = 60
 
 
 # ── ENRICH COIN ───────────────────────────────────────────────────────────────
 
 def enrich_coin(coin):
+    """Add live orderbook, funding, trade flow, and 5m candle context to a screener coin."""
     symbol = coin["symbol"]
     try:
         ob     = exchange.get_orderbook(symbol)
@@ -118,8 +36,8 @@ def enrich_coin(coin):
         trades = exchange.get_recent_trades(symbol)
         c5m    = exchange.get_klines(symbol, "5", limit=24)
 
-        bid_vol = sum(float(b[1]) for b in ob.get("b", [])[:10])
-        ask_vol = sum(float(a[1]) for a in ob.get("a", [])[:10])
+        bid_vol    = sum(float(b[1]) for b in ob.get("b", [])[:10])
+        ask_vol    = sum(float(a[1]) for a in ob.get("a", [])[:10])
         ob_bid_pct = round(bid_vol / (bid_vol + ask_vol) * 100, 1) if (bid_vol + ask_vol) > 0 else 50
 
         buys  = sum(1 for t in trades if t.get("side") == "Buy")
@@ -127,7 +45,8 @@ def enrich_coin(coin):
 
         last6 = c5m[-6:] if len(c5m) >= 6 else c5m
         candle_desc = " | ".join([
-            f"{'▲' if c['close'] > c['open'] else '▼'} O:{c['open']} H:{c['high']} L:{c['low']} C:{c['close']} V:{round(c['volume'])}"
+            f"{'▲' if c['close'] > c['open'] else '▼'} "
+            f"O:{c['open']} H:{c['high']} L:{c['low']} C:{c['close']} V:{round(c['volume'])}"
             for c in last6
         ])
 
@@ -142,16 +61,17 @@ def enrich_coin(coin):
             "candles_5m_last6": candle_desc,
         }
     except Exception as e:
+        print(f"    ⚠️  {symbol} enrich error: {e}")
         return {**coin, "enrich_error": str(e)}
 
 
 # ── STEP 1: CHOOSE COIN ───────────────────────────────────────────────────────
 
 def step1_choose_trade(coins, btc):
-    coins_json = json.dumps([{
-        k: v for k, v in c.items()
-        if k != "candles_5m_last6"
-    } for c in coins], indent=2)
+    coins_json = json.dumps([
+        {k: v for k, v in c.items() if k != "candles_5m_last6"}
+        for c in coins
+    ], indent=2)
 
     prompt = f"""You are an elite high-frequency scalper selecting the single best micro-scalp trade available right now.
 
@@ -177,7 +97,7 @@ EVALUATION CRITERIA (rank each candidate mentally before choosing):
 TASK:
 1. Score and rank all candidates mentally.
 2. Select the single best candidate and direction (LONG or SHORT).
-3. Write a detailed thesis (3–4 sentences) explaining: why this coin, why this direction, what structural level the TP will target, and what makes this the cleanest setup right now. This thesis will be passed directly to the execution engine — be specific and actionable.
+3. Write a detailed thesis (3–4 sentences) explaining: why this coin, why this direction, what structural level the TP will target, and what makes this the cleanest setup right now.
 
 Reply ONLY valid JSON:
 {{
@@ -187,26 +107,27 @@ Reply ONLY valid JSON:
   "thesis": "Full 3-4 sentence actionable thesis covering coin selection rationale, directional conviction, target structural level for TP, and current setup quality."
 }}"""
 
-    resp = ask_gemini(prompt, temperature=0.1)
-    return parse_json(resp)
+    return ask_gemini_structured(prompt, temperature=0.1)
 
 
 # ── STEP 2: DEFINE SCALPING PARAMETERS ────────────────────────────────────────
 
-def step2_define_params(coin, btc, fresh):
+def step2_define_params(coin, btc, snap):
     symbol    = coin["symbol"]
     direction = coin["direction"]
     thesis    = coin.get("thesis", coin.get("why_chosen", "No thesis provided."))
-    close     = fresh["close"]
+    close     = snap["close"]
 
     candles_str = "\n".join([
         f"  O:{c['open']} H:{c['high']} L:{c['low']} C:{c['close']} V:{round(c['volume'])}"
-        for c in fresh["candles_15m"][-15:]
+        for c in snap["candles_15m"][-15:]
     ])
 
-    prompt = f"""You are an elite high-frequency scalp execution engine. Your job is to define precise entry, TP, and leverage parameters for a trade that has already been selected and analysed.
+    swing_high_ref = snap["swing_highs"][-1] if snap["swing_highs"] else "N/A"
 
-TRADE SELECTION THESIS (from Step 1 — your parameters must be consistent with this analysis):
+    prompt = f"""You are an elite high-frequency scalp execution engine. Define precise entry, TP, and leverage for a trade already selected and analysed.
+
+TRADE SELECTION THESIS:
 "{thesis}"
 
 TRADE DIRECTION:
@@ -216,31 +137,31 @@ TRADE DIRECTION:
 - BTC regime: {btc['regime']}
 
 FRESH MARKET DATA:
-- RSI 15m: {fresh['rsi_15m']} | RSI 1h: {fresh['rsi_1h']}
-- EMA9/21 (15m): {fresh['ema9_15m']} / {fresh['ema21_15m']}
-- EMA20/50 (1h): {fresh['ema20_1h']} / {fresh['ema50_1h']}
-- ATR 15m: {fresh['atr_15m']} ({fresh['atr_pct']}% of price)
-- VWAP 15m: {fresh['vwap_15m']} | Above VWAP: {fresh['above_vwap']}
-- BB Upper/Lower: {fresh['bb_upper']} / {fresh['bb_lower']}
-- Swing highs: {fresh['swing_highs']}
-- Swing lows: {fresh['swing_lows']}
+- RSI 15m: {snap['rsi_15m']} | RSI 1h: {snap['rsi_1h']}
+- EMA9/21 (15m): {snap['ema9_15m']} / {snap['ema21_15m']}
+- EMA20/50 (1h): {snap['ema20_1h']} / {snap['ema50_1h']}
+- ATR 15m: {snap['atr_15m']} ({snap['atr_pct']}% of price)
+- VWAP 15m: {snap['vwap_15m']} | Above VWAP: {snap['above_vwap']}
+- BB Upper/Lower: {snap['bb_upper']} / {snap['bb_lower']}
+- Swing highs: {snap['swing_highs']}
+- Swing lows: {snap['swing_lows']}
 - LAST 15 CANDLES (15m):
 {candles_str}
 
 SCALPING MATH & GOALS:
-1. ENTRY: Place the limit entry at the current close or a slightly better price if the candle structure supports it (e.g. just above a micro support for LONG).
-2. TAKE PROFIT: Place TP at the nearest credible structural resistance (LONG) or support (SHORT) visible in the candle data or swing levels — consistent with the thesis above. This must be a realistic 1–3 candle expansion target, not an arbitrary offset.
-3. RETURN ON MARGIN GOAL: We target 30–40% gain on margin. Use this to derive leverage:
-   - Price Move % = (TP - Entry) / Entry  [use absolute value]
+1. ENTRY: Current close or slightly better if candle structure supports it.
+2. TAKE PROFIT: Nearest credible structural resistance (LONG) or support (SHORT) from candle data or swing levels — consistent with thesis.
+3. RETURN ON MARGIN GOAL: Target 30–40% gain on margin:
+   - Price Move % = abs(TP - Entry) / Entry
    - Leverage = Target RoM (0.30–0.40) / Price Move %
-   - Clamp leverage between 10x and 100x.However, we need to make sure that leverage is enough to make the order value at least 5.5 USDT.
-4. MINIMUM RR: The ratio of (TP distance / nearest invalidation distance) must be at least {MIN_RR}. If the setup does not meet this threshold, still provide the best possible parameters and reflect it in a lower confidence score.
-5. CONFIDENCE: Score 0–100 based on: indicator alignment with direction, candle momentum, VWAP/BB position, swing level clarity, and whether the thesis is well-supported by current data. Be honest — a weak setup should score below 60.
+   - Clamp leverage between 10x and 100x. Ensure order value ≥ 5.5 USDT.
+4. MINIMUM RR: TP distance / nearest invalidation distance ≥ {MIN_RR}. Reflect weak RR in lower confidence.
+5. CONFIDENCE: Score 0–100 based on indicator alignment, candle momentum, VWAP/BB position, swing level clarity. Below 60 = weak setup.
 
 RULES:
-- TP must be strictly above entry for LONG, strictly below entry for SHORT.
-- No stop loss. Set "sl" to 0.0.
-- entry_logic and tp_logic must directly reference the thesis and specific data points (e.g. "RSI at 34 recovering from oversold, TP at swing high {fresh['swing_highs'][-1] if fresh['swing_highs'] else 'N/A'}").
+- TP strictly above entry for LONG, strictly below for SHORT.
+- No stop loss — set "sl" to 0.0.
+- entry_logic and tp_logic must reference the thesis and specific data points (e.g. "RSI at 34 recovering, TP at swing high {swing_high_ref}").
 
 Reply ONLY valid JSON:
 {{
@@ -254,22 +175,21 @@ Reply ONLY valid JSON:
   "tp_logic": "Specific TP rationale referencing structural level from thesis"
 }}"""
 
-    resp = ask_gemini(prompt, temperature=0.1)
-    return parse_json(resp)
+    return ask_gemini_structured(prompt, temperature=0.1)
 
 
-# ── RUN MAIN LOOP ─────────────────────────────────────────────────────────────
+# ── RUN ───────────────────────────────────────────────────────────────────────
 
 def run():
     try:
         with open("screener_output.json") as f:
-            screener = json.load(f)
+            screener_out = json.load(f)
     except FileNotFoundError:
         print("❌  screener_output.json not found. Run screener.py first.")
         return None
 
-    btc   = screener["btc"]
-    coins = screener["coins"]
+    btc   = screener_out["btc"]
+    coins = screener_out["coins"]
 
     if not coins:
         print("⛔  No coins passed screener. Cannot trade.")
@@ -284,14 +204,14 @@ def run():
     for coin in top_coins:
         ec = enrich_coin(coin)
         status = "✅" if "enrich_error" not in ec else "⚠️ "
-        print(f"    {status} {ec['symbol']}" + (f" — enrich error: {ec['enrich_error']}" if "enrich_error" in ec else ""))
+        print(f"    {status} {ec['symbol']}" + (f" — {ec['enrich_error']}" if "enrich_error" in ec else ""))
         enriched.append(ec)
 
     if not enriched:
         print("❌  All enrichments failed. Cannot trade.")
         return None
 
-    # ── STEP 1: Choose coin + direction + thesis ───────────────────────────────
+    # ── Step 1: Choose coin + direction + thesis ───────────────────────────────
     print(f"\n🤖  Step 1: Choosing best candidate from {len(enriched)} coins …")
     try:
         trade_choice = step1_choose_trade(enriched, btc)
@@ -299,45 +219,45 @@ def run():
         direction = trade_choice.get("direction", "LONG")
         thesis    = trade_choice.get("thesis", trade_choice.get("why_chosen", ""))
     except Exception as e:
-        print(f"    ⚠️  Gemini Error choosing coin: {e}. Defaulting to top screener coin (LONG).")
+        print(f"    ⚠️  Gemini step 1 error: {e}. Defaulting to top screener coin (LONG).")
         symbol    = enriched[0]["symbol"]
         direction = "LONG"
         thesis    = "Fallback to top screener coin due to API disruption."
         trade_choice = {"symbol": symbol, "direction": direction,
                         "why_chosen": thesis, "thesis": thesis}
 
+    trade_choice["thesis"] = thesis
     print(f"    ✅  Selected : {symbol} {direction}")
     print(f"    Why chosen : {trade_choice.get('why_chosen')}")
     print(f"    Thesis     : {thesis}")
 
-    # Attach thesis to trade_choice so step2 receives it
-    trade_choice["thesis"] = thesis
-
-    # ── Fetch fresh indicators for chosen symbol ───────────────────────────────
+    # ── Fetch fresh snapshot for chosen symbol ─────────────────────────────────
     print(f"\n⚙️   Fetching deep indicators for {symbol} …")
-    fresh = get_fresh_indicators(symbol)
-    close = fresh["close"]
+    try:
+        snap  = analysis.build_snapshot(symbol)
+    except Exception as e:
+        print(f"❌  Failed to build indicator snapshot for {symbol}: {e}")
+        return None
+    close = snap["close"]
 
-    # ── STEP 2: Entry / TP / Leverage / Confidence ────────────────────────────
+    # ── Step 2: Entry / TP / Leverage / Confidence ────────────────────────────
     print(f"\n🤖  Step 2: Calculating execution parameters …")
-    params   = None
-    entry    = close
-    tp       = None
-    leverage = 30
+    params     = None
+    entry      = close
+    tp         = None
+    leverage   = 30
     confidence = 0
 
     try:
-        params     = step2_define_params(trade_choice, btc, fresh)
+        params     = step2_define_params(trade_choice, btc, snap)
         entry      = float(params.get("entry", close))
         tp         = float(params.get("tp", 0))
         leverage   = int(params.get("calculated_leverage", 30))
         confidence = int(params.get("confidence", 0))
     except Exception as e:
-        print(f"    ⚠️  Gemini Error defining parameters: {e}. Using algorithmic fallback.")
-        params = None
+        print(f"    ⚠️  Gemini step 2 error: {e}. Using ATR fallback.")
 
-    # ── TP direction guard (#6) ────────────────────────────────────────────────
-    # Ensures TP is strictly on the profitable side of entry before proceeding.
+    # ── TP direction guard ─────────────────────────────────────────────────────
     tp_valid = (
         tp is not None and tp > 0 and
         ((direction == "LONG"  and tp > entry) or
@@ -345,44 +265,33 @@ def run():
     )
 
     if not tp_valid:
-        if tp is not None and tp > 0:
-            print(f"    ⚠️  Gemini returned TP {tp} on wrong side of entry {entry} for {direction}. Using ATR fallback.")
-        else:
-            print(f"    ⚠️  Gemini returned invalid TP. Using ATR fallback.")
-
-        # Algorithmic fallback — ATR-aware, direction-correct
-        entry    = close
-        atr      = fresh["atr_15m"] if fresh["atr_15m"] else (close * 0.005)
-        move_pct = 0.008
-        leverage = max(10, min(100, round(0.35 / move_pct)))  # ~43x for 0.8% move targeting 35% RoM
-        if direction == "LONG":
-            tp = round(entry * (1 + move_pct), 8)
-        else:
-            tp = round(entry * (1 - move_pct), 8)
-        confidence = 40  # Lower confidence to reflect fallback
-        params = {
-            "entry_logic": "Algorithmic fallback — Gemini TP was invalid or wrong direction.",
-            "tp_logic": f"ATR-based fallback: {move_pct*100}% micro move targeting ~35% RoM at {leverage}x.",
+        print(f"    ⚠️  TP {tp} invalid for {direction} at {entry}. Using ATR fallback.")
+        entry      = close
+        atr        = snap["atr_15m"] or (close * 0.005)
+        move_pct   = 0.008
+        leverage   = max(10, min(100, round(0.35 / move_pct)))
+        tp         = round(entry * (1 + move_pct if direction == "LONG" else 1 - move_pct), 8)
+        confidence = 40
+        params     = {
+            "entry_logic": "Algorithmic fallback — Gemini TP was invalid.",
+            "tp_logic":    f"ATR fallback: {move_pct*100}% micro move at {leverage}x.",
         }
 
-    # ── Clamp leverage ─────────────────────────────────────────────────────────
     leverage = max(10, min(100, leverage))
 
-    # ── Confidence threshold check ─────────────────────────────────────────────
-    if confidence < 60:
-        print(f"\n⛔  Trade confidence {confidence}/100 is below the minimum threshold of 60/100. Skipping trade.")
+    # ── Confidence threshold ───────────────────────────────────────────────────
+    if confidence < MIN_CONFIDENCE:
+        print(f"\n⛔  Confidence {confidence}/100 below minimum {MIN_CONFIDENCE}/100. Skipping trade.")
         decision = {
-            "timestamp":         datetime.now(timezone.utc).isoformat(),
-            "verdict":           "SKIP",
-            "reason":            f"Confidence {confidence}/100 is below minimum threshold of 60/100.",
-            "symbol":            symbol,
-            "confidence":        confidence,
+            "timestamp":  datetime.now(timezone.utc).isoformat(),
+            "verdict":    "SKIP",
+            "reason":     f"Confidence {confidence}/100 below minimum {MIN_CONFIDENCE}/100.",
+            "symbol":     symbol,
+            "confidence": confidence,
         }
         with open("gemini_decision.json", "w") as f:
             json.dump(decision, f, indent=2)
         return None
-
-    sl = 0.0  # No SL — managed externally
 
     # ── Build and save decision ────────────────────────────────────────────────
     decision = {
@@ -390,7 +299,7 @@ def run():
         "symbol":            symbol,
         "direction":         direction,
         "entry":             entry,
-        "sl":                sl,
+        "sl":                0.0,
         "tp":                tp,
         "leverage":          leverage,
         "confidence":        confidence,
@@ -398,8 +307,8 @@ def run():
         "target_return_pct": "30% - 40%",
         "why_chosen":        trade_choice.get("why_chosen"),
         "thesis":            thesis,
-        "entry_logic":       params.get("entry_logic") if params else "",
-        "tp_logic":          params.get("tp_logic") if params else "",
+        "entry_logic":       params.get("entry_logic", "") if params else "",
+        "tp_logic":          params.get("tp_logic", "") if params else "",
         "btc_regime":        btc["regime"],
     }
 
@@ -424,4 +333,3 @@ def run():
 
 if __name__ == "__main__":
     run()
-

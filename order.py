@@ -14,17 +14,9 @@ import math
 from datetime import datetime, timezone
 from pybit.unified_trading import HTTP
 import config
+import exchange
 
 ORDER_SIZE_USD = getattr(config, "ORDER_SIZE_USD", 1)
-
-
-def get_instrument_info(symbol, session):
-    r = session.get_instruments_info(category="linear", symbol=symbol)
-    info = r["result"]["list"][0]
-    lot  = info["lotSizeFilter"]
-    min_qty  = float(lot["minOrderQty"])
-    qty_step = float(lot["qtyStep"])
-    return min_qty, qty_step
 
 
 def round_step(value, step):
@@ -160,7 +152,7 @@ def run(auto=False):
         return None
 
     session = HTTP(
-        testnet=False,
+        testnet=getattr(config, "TESTNET", False),
         api_key=bybit_api_key,
         api_secret=bybit_api_secret,
     )
@@ -170,7 +162,9 @@ def run(auto=False):
 
     print(f"\n⚙️   Fetching instrument info for {symbol} …")
     try:
-        min_qty, qty_step = get_instrument_info(symbol, session)
+        filters  = exchange.get_instrument_info(symbol, session)
+        min_qty  = filters["min_qty"]
+        qty_step = filters["qty_step"]
         print(f"    min_qty={min_qty} | qty_step={qty_step}")
     except Exception as e:
         print(f"❌  Failed to get instrument info: {e}")

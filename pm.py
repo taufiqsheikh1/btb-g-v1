@@ -18,66 +18,23 @@ import time
 import math
 import os
 import csv
-import requests
 from datetime import datetime, timezone
 from pybit.unified_trading import HTTP
 import config
 import exchange
 import indicators
+from gemini import ask_gemini_structured
 
 # ── CONFIGURATION & LIMITS ───────────────────────────────────────────────────
-BASE_URL = "https://api.bybit.com"
 GEMINI_API_KEY = getattr(config, "GEMINI_API_KEY", "")
 if not GEMINI_API_KEY:
     raise ValueError("GEMINI_API_KEY is not set in config.py — cannot start Position Manager.")
-# Configured model is gemini-3.1-flash-lite
-GEMINI_URL = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent?key={GEMINI_API_KEY}"
 PM_LOG_FILE = "pm_history.csv"
 
 # Safety rules for DCA Grid - Optimized for High-Frequency Scalping
 MAX_DCA_TIERS = 3              # Maximum number of scaling safety levels allowed
 DCA_MIN_DISTANCE_ATR = 0.5     # Tightened from 0.8: allows aggressive capture of micro-pullbacks/liquidity sweeps
 MAX_TOTAL_ALLOCATION_USD = 25.0 # Absolute guardrail to prevent runaway exposure
-
-
-# ── HELPER: EXPONENTIAL BACKOFF FOR GEMINI ────────────────────────────────────
-
-def ask_gemini_with_retry(prompt, system_instruction, response_schema=None):
-    """Sends a prompt to Gemini with exponential backoff safety (Up to 5 retries)."""
-    payload = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "systemInstruction": {"parts": [{"text": system_instruction}]}
-    }
-    
-    if response_schema:
-        payload["generationConfig"] = {
-            "responseMimeType": "application/json",
-            "responseSchema": response_schema,
-            "temperature": 0.2
-        }
-    else:
-        payload["generationConfig"] = {
-            "temperature": 0.2
-        }
-
-    delays = [1, 2, 4, 8, 16]
-    for attempt, delay in enumerate(delays):
-        try:
-            r = requests.post(GEMINI_URL, json=payload, timeout=20)
-            if r.status_code == 200:
-                result = r.json()
-                text = result["candidates"][0]["content"]["parts"][0]["text"]
-                return text
-            elif r.status_code == 429:
-                print(f"  ⚠️ Gemini attempt {attempt + 1}: rate limited (429). Retrying in {delay}s...")
-            else:
-                print(f"  ⚠️ Gemini attempt {attempt + 1}: HTTP {r.status_code} — {r.text[:200]}")
-        except Exception as e:
-            print(f"  ⚠️ Gemini attempt {attempt + 1} exception: {e}")
-        time.sleep(delay)
-
-    raise RuntimeError("Gemini API became unresponsive after 5 retries with exponential backoff.")
-
 
 
 
@@ -223,8 +180,7 @@ Return:
 
     print("🧠 Consulting Gemini Autonomous Grid Engine for strategic decisions...")
     try:
-        response_text = ask_gemini_with_retry(prompt, system_instruction, schema)
-        decision = json.loads(response_text)
+        decision = ask_gemini_structured(prompt, system=system_instruction, schema=schema)
     except Exception as e:
         print(f"⚠️ Grid Decision Engine error: {e}. Defaulting to HOLD position.")
         decision = {
@@ -410,10 +366,9 @@ Return exactly {active_units_count} target prices in the "tp_targets" array, ord
     }
 
     try:
-        tp_response = ask_gemini_with_retry(tp_prompt, tp_system, tp_schema)
-        tp_decision = json.loads(tp_response)
+        tp_decision    = ask_gemini_structured(tp_prompt, system=tp_system, schema=tp_schema)
         raw_tp_targets = tp_decision.get("tp_targets", [])
-        tp_reason = tp_decision.get("reason", "")
+        tp_reason      = tp_decision.get("reason", "")
         print(f"   🧠 Gemini TP targets: {raw_tp_targets}")
         print(f"   Reason: {tp_reason}")
     except Exception as e:
@@ -533,7 +488,7 @@ def execute_strategy():
     # ── LOAD ORIGINAL TRADE LEVERAGE ─────────────────────────────────────────
     original_leverage = load_trade_leverage(config_leverage)
 
-    session = HTTP(testnet=False, api_key=bybit_api_key, api_secret=bybit_api_secret)
+    session = HTTP(testnet=getattr(config, "TESTNET", False), api_key=bybit_api_key, api_secret=bybit_api_secret)
 
     # ── EARLY EXIT GUARD ──────────────────────────────────────────────────────
     positions_list = fetch_active_position(session)

@@ -44,7 +44,7 @@ def make_session():
     bybit_api_secret = getattr(config, "BYBIT_API_SECRET", getattr(config, "API_SECRET", None))
     if not bybit_api_key or not bybit_api_secret:
         raise RuntimeError("Bybit API keys missing in config.py")
-    return HTTP(testnet=False, api_key=bybit_api_key, api_secret=bybit_api_secret)
+    return HTTP(testnet=getattr(config, "TESTNET", False), api_key=bybit_api_key, api_secret=bybit_api_secret)
 
 
 def has_active_position(session):

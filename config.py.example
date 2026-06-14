@@ -1,4 +1,4 @@
-  # config.py — API credentials and trading settings
+# config.py — API credentials and trading settings
 # Never commit this file to version control!
 
 # Bybit API
@@ -7,9 +7,12 @@ BYBIT_API_SECRET = "xxx"
 
 # Google Gemini API
 GEMINI_API_KEY = "xxx"
+GEMINI_MODEL   = "gemini-2.0-flash-lite"  # Change here to update all modules at once
+
+# Testnet mode — set True for paper trading, False for live
+TESTNET = True
 
 # Trading settings
-LEVERAGE       = 25       # leverage multiplier
-ORDER_SIZE_USD = 0.21        # margin per trade in USD
-ACCOUNT_SIZE    = 100    # total account size in USD — update manually afte>
-
+LEVERAGE       = 25      # Fallback leverage (Gemini sets this dynamically)
+ORDER_SIZE_USD = 0.21    # Margin per trade in USD
+ACCOUNT_SIZE   = 100     # Total account size in USD — update manually after deposits/withdrawals
