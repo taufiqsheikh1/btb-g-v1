@@ -26,10 +26,6 @@ from core.gemini import ask_gemini_structured
 from paths import LAST_ORDER, GEMINI_DECISION, PM_HISTORY
 
 # ── CONFIGURATION & LIMITS ───────────────────────────────────────────────────
-GEMINI_API_KEY = getattr(config, "GEMINI_API_KEY", "")
-if not GEMINI_API_KEY:
-    raise ValueError("GEMINI_API_KEY is not set in config.py — cannot start Position Manager.")
-PM_LOG_FILE = PM_HISTORY
 
 # Safety rules for DCA Grid - Optimized for High-Frequency Scalping
 MAX_DCA_TIERS = 3              # Maximum number of scaling safety levels allowed
@@ -42,8 +38,8 @@ MAX_TOTAL_ALLOCATION_USD = 25.0 # Absolute guardrail to prevent runaway exposure
 
 def log_risk_action(symbol, action, size, price, reason):
     """Appends risk adjustment records to the position history CSV."""
-    write_header = not os.path.exists(PM_LOG_FILE) or os.path.getsize(PM_LOG_FILE) == 0
-    with open(PM_LOG_FILE, "a", newline="") as f:
+    write_header = not os.path.exists(PM_HISTORY) or os.path.getsize(PM_HISTORY) == 0
+    with open(PM_HISTORY, "a", newline="") as f:
         writer = csv.writer(f)
         if write_header:
             writer.writerow(["timestamp", "symbol", "action", "size", "execution_price", "reason"])
@@ -612,3 +608,4 @@ def execute_strategy():
 
     # Standalone TP Audit and Placement
     audit_and_deploy_tp(session, symbol, side, position_idx, active_tp_orders, total_active_qty, unit_qty, active_units_count, entry_price, mark_price, original_leverage, unrealized_pnl, pnl_pct, atr_15m, rsi_15m, highs, lows, bid_ratio, order_size_usd, min_qty, qty_step, tick_size, round_price, round_qty)
+
