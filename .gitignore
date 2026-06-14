@@ -1,1 +1,11 @@
 config.py
+
+
+# Byte-compiled / optimized / DLL files
+__pycache__/                                                                *.py[cod]
+
+# Local data and logs
+pm_history.csv
+*.json
+*.zip
+gate_skip_log.csv
