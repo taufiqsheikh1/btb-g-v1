@@ -30,6 +30,7 @@ import pm
 # ── Config ────────────────────────────────────────────────────────────────────
 CHECK_INTERVAL_SECONDS = 5 * 60    # position check + SGSO cadence
 PM_INTERVAL_SECONDS    = 15 * 60   # minimum gap between PM runs
+PM_TOLERANCE_SECONDS   = 30        # fire PM early if due within this window
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -171,7 +172,7 @@ def main():
 
             if active:
                 elapsed_since_pm = time.time() - last_pm_time
-                if elapsed_since_pm >= PM_INTERVAL_SECONDS:
+                if elapsed_since_pm >= PM_INTERVAL_SECONDS - PM_TOLERANCE_SECONDS:
                     run_pm()
                     last_pm_time = time.time()
                 else:
