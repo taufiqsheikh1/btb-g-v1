@@ -15,9 +15,9 @@ import time
 import csv
 import os
 from datetime import datetime, timezone
-import exchange
-import indicators
-import analysis
+import config
+from core import exchange, indicators, analysis
+from paths import SCREENER_OUTPUT, GATE_SKIP_LOG
 
 # ── CONFIG ────────────────────────────────────────────────────────────────────
 MIN_VOLUME_24H      = 30_000_000   # $30M
@@ -28,7 +28,7 @@ MAX_ATR_PCT         = 4.5          # raised from 3.0 — recovers high-momentum 
 MIN_ADX_15M         = 18           # relaxed from 25 — fewer coins killed by lagging ADX
 MIN_ADX_1H          = 15           # relaxed from 20
 TOP_N               = 5
-SKIP_LOG            = "gate_skip_log.csv"
+SKIP_LOG            = GATE_SKIP_LOG
 # ─────────────────────────────────────────────────────────────────────────────
 
 
@@ -353,7 +353,7 @@ def run():
         "coins":     top,
     }
 
-    with open("screener_output.json", "w") as f:
+    with open(SCREENER_OUTPUT, "w") as f:
         json.dump(output, f, indent=2)
 
     if not top:
@@ -373,7 +373,7 @@ def run():
         )
     print(f"{'─'*80}")
     print(f"\n✅  Top {len(top)} coins saved to screener_output.json")
-    print(f"📝  Gate skips appended to {SKIP_LOG}\n")
+    print(f"📝  Gate skips appended to gate_skip_log.csv\n")
 
     return top
 

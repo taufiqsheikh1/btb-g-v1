@@ -21,15 +21,15 @@ import csv
 from datetime import datetime, timezone
 from pybit.unified_trading import HTTP
 import config
-import exchange
-import indicators
-from gemini import ask_gemini_structured
+from core import exchange, indicators
+from core.gemini import ask_gemini_structured
+from paths import LAST_ORDER, GEMINI_DECISION, PM_HISTORY
 
 # ── CONFIGURATION & LIMITS ───────────────────────────────────────────────────
 GEMINI_API_KEY = getattr(config, "GEMINI_API_KEY", "")
 if not GEMINI_API_KEY:
     raise ValueError("GEMINI_API_KEY is not set in config.py — cannot start Position Manager.")
-PM_LOG_FILE = "pm_history.csv"
+PM_LOG_FILE = PM_HISTORY
 
 # Safety rules for DCA Grid - Optimized for High-Frequency Scalping
 MAX_DCA_TIERS = 3              # Maximum number of scaling safety levels allowed
@@ -54,7 +54,7 @@ def load_trade_leverage(config_leverage):
     Derives unit_qty using the leverage that was ACTUALLY used to open the initial position.
     """
     original_leverage = None
-    for artifact, key in [("last_order.json", "leverage"), ("gemini_decision.json", "leverage")]:
+    for artifact, key in [(LAST_ORDER, "leverage"), (GEMINI_DECISION, "leverage")]:
         try:
             with open(artifact) as f:
                 data = json.load(f)

@@ -15,9 +15,9 @@ Run standalone:
 import json
 from datetime import datetime, timezone
 import config
-import exchange
-import analysis
-from gemini import ask_gemini, ask_gemini_structured
+from core import exchange, analysis
+from core.gemini import ask_gemini, ask_gemini_structured
+from paths import SCREENER_OUTPUT, GEMINI_DECISION
 
 ORDER_SIZE_USD = getattr(config, "ORDER_SIZE_USD", 1)
 ACCOUNT_SIZE   = getattr(config, "ACCOUNT_SIZE", 100)
@@ -182,7 +182,7 @@ Reply ONLY valid JSON:
 
 def run():
     try:
-        with open("screener_output.json") as f:
+        with open(SCREENER_OUTPUT) as f:
             screener_out = json.load(f)
     except FileNotFoundError:
         print("❌  screener_output.json not found. Run screener.py first.")
@@ -289,7 +289,7 @@ def run():
             "symbol":     symbol,
             "confidence": confidence,
         }
-        with open("gemini_decision.json", "w") as f:
+        with open(GEMINI_DECISION, "w") as f:
             json.dump(decision, f, indent=2)
         return None
 
@@ -312,7 +312,7 @@ def run():
         "btc_regime":        btc["regime"],
     }
 
-    with open("gemini_decision.json", "w") as f:
+    with open(GEMINI_DECISION, "w") as f:
         json.dump(decision, f, indent=2)
 
     print(f"\n{'═'*50}")

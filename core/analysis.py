@@ -11,8 +11,7 @@ Usage:
     # snap["close"], snap["rsi_15m"], snap["atr_15m"], snap["candles_15m"], ...
 """
 
-import exchange
-import indicators
+from core import exchange, indicators
 
 
 def build_snapshot(symbol):

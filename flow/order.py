@@ -14,7 +14,8 @@ import math
 from datetime import datetime, timezone
 from pybit.unified_trading import HTTP
 import config
-import exchange
+from core import exchange
+from paths import GEMINI_DECISION, LAST_ORDER
 
 ORDER_SIZE_USD = getattr(config, "ORDER_SIZE_USD", 1)
 
@@ -127,7 +128,7 @@ def run(auto=False):
     auto=True   → looper/automated mode (skips confirmation prompt, places immediately).
     """
     try:
-        with open("gemini_decision.json") as f:
+        with open(GEMINI_DECISION) as f:
             decision = json.load(f)
     except FileNotFoundError:
         print("❌  gemini_decision.json not found. Run gemini_screen.py first.")
@@ -252,7 +253,7 @@ def run(auto=False):
             "status":    "open",
         }
 
-        with open("last_order.json", "w") as f:
+        with open(LAST_ORDER, "w") as f:
             json.dump(last_order, f, indent=2)
 
         print(f"💾  Saved order receipt to last_order.json\n")

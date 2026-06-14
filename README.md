@@ -14,32 +14,41 @@ This bot uses a **No-SL (No Stop-Loss) DCA Strategy**: it captures small, high-p
 - **Dynamic Leverage** — Automatically calculated (10x–100x) based on structural TP distance, enforcing capital efficiency while respecting Bybit's $5 USDT minimum order value.
 - **Drift-Free Timing** — Loop ticks are wall-clock aligned (:00, :05, :10 …) so cycles never drift even if work takes variable time.
 - **Testnet / Live toggle** — Single flag in `config.py` controls all exchange connections.
-- **Modular Architecture** — Every stage can be run independently for testing.
+- **Clean modular structure** — Logic split into `core/` and `flow/` packages. All generated files go to `logs/`. Easy to navigate and extend.
 
 ---
 
-## 🏗️ Architecture & Codebase
+## 🏗️ Project Structure
 
-### Core Trading Flow
-
-| File | Role |
-|---|---|
-| `main.py` | 3-option CLI dashboard — run once, start looper, or exit |
-| `looper.py` | Dual-cadence heartbeat: SGSO every 5 min (no position) / PM every 15 min (position held) |
-| `screener.py` | 3-gate market filter: Liquidity → Volatility/ATR → Trend/ADX. Outputs `screener_output.json` |
-| `gemini_screen.py` | AI brain: enriches top 5 candidates with live orderbook + trade flow data, selects best coin/direction/parameters. Outputs `gemini_decision.json` |
-| `order.py` | Execution engine: syncs leverage, sizes position, cancels stale orders on other coins, places limit order |
-
-### Risk & Shared Utilities
-
-| File | Role |
-|---|---|
-| `pm.py` | Position Manager: audits open trades, deploys up to 3 AI-calibrated DCA safety tiers with embedded partial TPs, triggers emergency exit if needed |
-| `gemini.py` | Shared Gemini API client used by all modules. Single place to configure model, retries, and backoff |
-| `analysis.py` | Shared indicator snapshot builder: fetches 15m/1h/5m candles and runs the full TA suite for any symbol |
-| `indicators.py` | TA math library: EMA, ATR, RSI, ADX, Bollinger Bands, VWAP, Swing Highs/Lows, Volume Spike, BB Squeeze Intensity |
-| `exchange.py` | Bybit V5 API wrapper with automatic retry, exponential backoff, and strict error handling |
-| `config.py` | Credentials, model name, testnet toggle, and trading risk parameters |
+```
+btb-g-v2/
+│
+├── core/                    ← shared building blocks
+│   ├── exchange.py          ← Bybit V5 API wrappers with retry/backoff
+│   ├── indicators.py        ← TA math: EMA, ATR, RSI, ADX, BB, VWAP, etc.
+│   ├── gemini.py            ← shared Gemini AI client (one place for model/retries)
+│   ├── analysis.py          ← builds a full indicator snapshot for any symbol
+│   └── screener.py          ← 3-gate market filter, outputs top candidates
+│
+├── flow/                    ← the SGSO pipeline steps
+│   ├── gemini_screen.py     ← AI coin selection and trade parameter generation
+│   ├── order.py             ← order execution: leverage sync, sizing, placement
+│   └── pm.py                ← Position Manager: DCA grids, TP orders, emergency exit
+│
+├── logs/                    ← all generated artifacts (auto-created, never edit)
+│   ├── screener_output.json
+│   ├── gemini_decision.json
+│   ├── last_order.json
+│   ├── gate_skip_log.csv
+│   └── pm_history.csv
+│
+├── paths.py                 ← single source of truth for all file paths (set-and-forget)
+├── config.py                ← your credentials and settings (never commit this)
+├── config.py.example        ← template — copy to config.py and fill in
+├── looper.py                ← autonomous loop entry point
+├── main.py                  ← interactive 3-option CLI dashboard
+└── README.md
+```
 
 ---
 
@@ -60,10 +69,10 @@ pip install requests pybit
 ### 3. Configuration
 
 ```bash
-mv config.py.example config.py
+cp config.py.example config.py
 ```
 
-Open `config.py` and fill in your credentials and settings:
+Open `config.py` and fill in your credentials:
 
 ```python
 # Bybit API
@@ -83,22 +92,19 @@ ORDER_SIZE_USD = 0.25    # Base margin per trade in USD
 ACCOUNT_SIZE   = 100     # Total account size in USD
 ```
 
-> **Switch to live:** change `TESTNET = False`. All exchange connections across `looper.py`, `order.py`, and `pm.py` update automatically.
+> **Switch to live:** change `TESTNET = False`. All exchange connections update automatically.
 
 ---
 
 ## 🛡️ Position Sizing & Risk Management
 
-This bot is designed to run with a **microscopic margin size**.
-
 Set `ORDER_SIZE_USD` to **0.25% or less** of your `ACCOUNT_SIZE`.
 
-**Why so small?**
-The No-SL DCA strategy requires ample free margin to deploy safety rescue grids if a trade moves against you. An oversized initial entry leaves no room to average down, drastically increasing liquidation risk.
+The No-SL DCA strategy requires ample free margin to deploy safety rescue grids. An oversized initial entry leaves no room to average down, drastically increasing liquidation risk.
 
-> *Example: on a $1,000 account, `ORDER_SIZE_USD` should be $2.50 or less.*
+> *Example: on a $100 account, `ORDER_SIZE_USD` should be $0.25 or less.*
 
-If the configured `ORDER_SIZE_USD × leverage` falls below Bybit's $5 USDT minimum, the bot automatically scales the quantity up to meet the exchange requirement.
+If `ORDER_SIZE_USD × leverage` falls below Bybit's $5 USDT minimum, the bot automatically scales the quantity up to meet the exchange requirement.
 
 ---
 
@@ -125,23 +131,39 @@ python3 looper.py
 ### Standalone Modules (for testing)
 
 ```bash
-python3 screener.py        # Scan market → screener_output.json
-python3 gemini_screen.py   # AI selection → gemini_decision.json  (requires screener output)
-python3 order.py           # Place order                           (requires gemini output)
-python3 pm.py              # Run Position Manager once
+python3 -m core.screener          # Scan market → logs/screener_output.json
+python3 -m flow.gemini_screen     # AI selection → logs/gemini_decision.json
+python3 -m flow.order             # Place order   (requires gemini output)
+python3 -m flow.pm                # Run Position Manager once
 ```
 
 ---
 
-## 📊 File Outputs & Logging
+## 📊 Logs & Artifacts
+
+All generated files live in the `logs/` folder. Never edit these manually — they are read and written by the bot automatically.
 
 | File | Contents |
 |---|---|
-| `screener_output.json` | Top 5 candidates from the latest screener run |
+| `screener_output.json` | Top candidates from the latest screener run |
 | `gemini_decision.json` | Full AI thesis, confidence score, and execution parameters |
 | `last_order.json` | Receipt of the most recently placed entry order |
 | `gate_skip_log.csv` | Every coin that failed a screener gate and why |
 | `pm_history.csv` | Audit trail of all PM actions (DCA deployments, TP placements, emergency exits) |
+
+---
+
+## 🔁 How the Loop Works
+
+**Every 5 minutes:**
+- Checks Bybit for any active position.
+- **No position** → runs the full SGSO flow (Screener → Gemini → Order).
+- **Position exists** → holds. PM only fires if 15 minutes have passed since its last run.
+
+**Every 15 minutes (position held only):**
+- Runs the Position Manager to recalibrate the DCA safety grid and TP orders.
+
+BTC regime (BULLISH / BEARISH / CHOPPY) is checked and passed as context to Gemini but does not block the scan — Gemini makes the final call on whether conditions are suitable.
 
 ---
 

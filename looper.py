@@ -22,10 +22,8 @@ from datetime import datetime, timezone
 from pybit.unified_trading import HTTP
 import config
 
-import screener
-import gemini_screen
-import order
-import pm
+from core import screener
+from flow import gemini_screen, order, pm
 
 # ── Config ────────────────────────────────────────────────────────────────────
 CHECK_INTERVAL_SECONDS = 5 * 60    # position check + SGSO cadence
