@@ -10,3 +10,4 @@ pm_history.csv
 *.zip
 gate_skip_log.csv
 __pycache__/
+**/__init__.py
