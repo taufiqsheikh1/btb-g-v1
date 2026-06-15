@@ -13,7 +13,8 @@ This bot uses a **No-SL (No Stop-Loss) DCA Strategy**: it captures small, high-p
 - **Autonomous Position Manager** — Self-correcting grid engine that evaluates unrealized PnL, orderbook imbalance, and swing levels every 15 minutes to deploy DCA rescue layers or trigger an emergency market exit.
 - **Dynamic Leverage** — Automatically calculated (10x–100x) based on structural TP distance, enforcing capital efficiency while respecting Bybit's $5 USDT minimum order value.
 - **Drift-Free Timing** — Loop ticks are wall-clock aligned (:00, :05, :10 …) so cycles never drift even if work takes variable time.
-- **Testnet / Live toggle** — Single flag in `config.py` controls all exchange connections.
+- **Testnet / Live toggle** — Single flag in `config.py` controls all exchange connections, including PnL history fetching.
+- **PnL History** — Fetch, display, and save closed trade history to `logs/pnl_history.json` from the dashboard or standalone.
 - **Clean modular structure** — Logic split into `core/` and `flow/` packages. All generated files go to `logs/`. Easy to navigate and extend.
 
 ---
@@ -21,7 +22,7 @@ This bot uses a **No-SL (No Stop-Loss) DCA Strategy**: it captures small, high-p
 ## 🏗️ Project Structure
 
 ```
-btb-g-v2/
+btb-g-v1/
 │
 ├── core/                    ← shared building blocks
 │   ├── exchange.py          ← Bybit V5 API wrappers with retry/backoff
@@ -33,20 +34,22 @@ btb-g-v2/
 ├── flow/                    ← the SGSO pipeline steps
 │   ├── gemini_screen.py     ← AI coin selection and trade parameter generation
 │   ├── order.py             ← order execution: leverage sync, sizing, placement
-│   └── pm.py                ← Position Manager: DCA grids, TP orders, emergency exit
+│   ├── pm.py                ← Position Manager: DCA grids, TP orders, emergency exit
+│   └── pnl.py               ← fetch and display closed PnL history
 │
 ├── logs/                    ← all generated artifacts (auto-created, never edit)
 │   ├── screener_output.json
 │   ├── gemini_decision.json
 │   ├── last_order.json
 │   ├── gate_skip_log.csv
-│   └── pm_history.csv
+│   ├── pm_history.csv
+│   └── pnl_history.json
 │
 ├── paths.py                 ← single source of truth for all file paths (set-and-forget)
 ├── config.py                ← your credentials and settings (never commit this)
 ├── config.py.example        ← template — copy to config.py and fill in
 ├── looper.py                ← autonomous loop entry point
-├── main.py                  ← interactive 3-option CLI dashboard
+├── main.py                  ← interactive 4-option CLI dashboard
 └── README.md
 ```
 
@@ -81,7 +84,7 @@ BYBIT_API_SECRET = "your_bybit_secret_here"
 
 # Google Gemini API
 GEMINI_API_KEY = "your_gemini_key_here"
-GEMINI_MODEL   = "gemini-3.1-flash-lite"  # change here to update all modules at once
+GEMINI_MODEL   = "gemini-2.0-flash-lite"  # change here to update all modules at once
 
 # Testnet mode — True = paper trading, False = live
 TESTNET = True
@@ -92,7 +95,7 @@ ORDER_SIZE_USD = 0.25    # Base margin per trade in USD
 ACCOUNT_SIZE   = 100     # Total account size in USD
 ```
 
-> **Switch to live:** change `TESTNET = False`. All exchange connections update automatically.
+> **Switch to live:** change `TESTNET = False`. All exchange connections update automatically, including PnL history.
 
 ---
 
@@ -120,7 +123,8 @@ python3 main.py
 |---|---|
 | `1` | Run SGSO workflow once (auto, no prompts) |
 | `2` | Start looper — runs continuously until Ctrl+C |
-| `3` | Exit |
+| `3` | View PnL history — fetch, display, and save closed trades |
+| `4` | Exit |
 
 ### Direct Looper
 
@@ -133,9 +137,15 @@ python3 looper.py
 ```bash
 python3 -m core.screener          # Scan market → logs/screener_output.json
 python3 -m flow.gemini_screen     # AI selection → logs/gemini_decision.json
-python3 -m flow.order             # Place order   (requires gemini output)
+python3 -m flow.order             # Place order   (requires gemini_decision.json)
 python3 -m flow.pm                # Run Position Manager once
+python3 -m flow.pnl               # Fetch PnL history → logs/pnl_history.json
 ```
+
+> `flow/pnl.py` can also be run directly from inside the `flow/` directory:
+> ```bash
+> cd flow && python3 pnl.py
+> ```
 
 ---
 
@@ -150,6 +160,7 @@ All generated files live in the `logs/` folder. Never edit these manually — th
 | `last_order.json` | Receipt of the most recently placed entry order |
 | `gate_skip_log.csv` | Every coin that failed a screener gate and why |
 | `pm_history.csv` | Audit trail of all PM actions (DCA deployments, TP placements, emergency exits) |
+| `pnl_history.json` | Last 50 closed trades with timestamps, entry prices, and realized PnL |
 
 ---
 
