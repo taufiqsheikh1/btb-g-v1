@@ -3,8 +3,9 @@ main.py — Dashboard
 
 Options:
   1. SGSO workflow (once, auto) — screen → Gemini → order
-  2. Run looper                 — keeps running autonomously
-  3. Exit
+  2. Start looper               — keeps running autonomously
+  3. View PnL history           — fetch and display closed PnL
+  4. Exit
 
 Run:
     python3 main.py
@@ -12,7 +13,7 @@ Run:
 
 import traceback
 from core import screener
-from flow import gemini_screen, order
+from flow import gemini_screen, order, pnl
 import looper
 
 
@@ -63,7 +64,8 @@ def print_menu():
     print("═" * 44)
     print("  [1]  SGSO workflow — run once (auto)")
     print("  [2]  Start looper — run continuously")
-    print("  [3]  Exit")
+    print("  [3]  View PnL history")
+    print("  [4]  Exit")
     print("═" * 44)
 
 
@@ -84,11 +86,19 @@ def main():
                 print("\n  🛑  Looper stopped. Returning to menu.\n")
 
         elif choice == "3":
+            try:
+                pnl.run()
+            except Exception as e:
+                print(f"  ❌  PnL error: {e}")
+                traceback.print_exc()
+            input("\n  Press Enter to return to menu …")
+
+        elif choice == "4":
             print("\n  Bye!\n")
             break
 
         else:
-            print("  Invalid option — enter 1, 2, or 3.")
+            print("  Invalid option — enter 1, 2, 3, or 4.")
 
 
 if __name__ == "__main__":
