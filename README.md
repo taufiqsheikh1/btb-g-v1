@@ -81,7 +81,7 @@ BYBIT_API_SECRET = "your_bybit_secret_here"
 
 # Google Gemini API
 GEMINI_API_KEY = "your_gemini_key_here"
-GEMINI_MODEL   = "gemini-2.0-flash-lite"  # change here to update all modules at once
+GEMINI_MODEL   = "gemini-3.1-flash-lite"  # change here to update all modules at once
 
 # Testnet mode — True = paper trading, False = live
 TESTNET = True
