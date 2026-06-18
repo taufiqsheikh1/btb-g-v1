@@ -186,3 +186,4 @@ BTC regime (BULLISH / BEARISH / CHOPPY) is checked and passed as context to Gemi
 - **Test First** — Always validate on Bybit Testnet (`TESTNET = True`) before going live.
 
 **Trade at your own risk. Never deploy funds you cannot afford to lose.**
+
