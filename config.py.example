@@ -16,3 +16,8 @@ TESTNET = True
 LEVERAGE       = 25      # Fallback leverage (Gemini sets this dynamically)
 ORDER_SIZE_USD = 0.21    # Margin per trade in USD
 ACCOUNT_SIZE   = 100     # Total account size in USD — update manually after deposits/withdrawals
+
+# Partial TP order type — controls how all take-profit orders are placed
+# "Limit"  → passive fill at the target price (default, avoids slippage)
+# "Market" → immediate fill when triggered (guarantees exit, accepts slippage)
+TP_ORDER_TYPE  = "Limit"

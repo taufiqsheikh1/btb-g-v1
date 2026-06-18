@@ -1,11 +1,43 @@
 """
-exchange.py — Shared module for Bybit API wrappers with retries and error handling.
+exchange.py — Single source of truth for ALL Bybit API interaction.
+
+Covers:
+  - Public market data  (no auth required)
+  - Authenticated reads (positions, orders, wallet, instrument info)
+  - Authenticated writes (place order, cancel order, set leverage)
+  - Business-level placement helpers (entry order, DCA tier, TP close, emergency exit)
+
+A single pybit session is created at module load time from config.py.
+No other module imports pybit or creates sessions.
 """
 
-import requests
+import math
 import time
+import requests
+from pybit.unified_trading import HTTP
+import config
+
+# ── Session (created once at import time) ─────────────────────────────────────
+
+_session = HTTP(
+    testnet=getattr(config, "TESTNET", False),
+    api_key=getattr(config, "BYBIT_API_KEY", getattr(config, "API_KEY", "")),
+    api_secret=getattr(config, "BYBIT_API_SECRET", getattr(config, "API_SECRET", "")),
+)
 
 BASE_URL = "https://api.bybit.com"
+
+# ── TP order type (Limit or Market) ──────────────────────────────────────────
+
+_raw_tp = getattr(config, "TP_ORDER_TYPE", "Limit").strip().capitalize()
+TP_ORDER_TYPE = _raw_tp if _raw_tp in ("Limit", "Market") else "Limit"
+if _raw_tp not in ("Limit", "Market"):
+    print(f"⚠️  Invalid TP_ORDER_TYPE '{getattr(config, 'TP_ORDER_TYPE', '')}' in config — defaulting to 'Limit'.")
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# PUBLIC MARKET DATA  (unauthenticated, uses requests)
+# ═══════════════════════════════════════════════════════════════════════════════
 
 def get_klines(symbol, interval, limit=50, retries=3):
     for attempt in range(retries):
@@ -105,20 +137,25 @@ def get_all_tickers(retries=3):
     raise RuntimeError(f"get_all_tickers failed after {retries} attempts.")
 
 
-def get_instrument_info(symbol, session):
-    r = session.get_instruments_info(category="linear", symbol=symbol)
+# ═══════════════════════════════════════════════════════════════════════════════
+# AUTHENTICATED READS
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def get_instrument_info(symbol):
+    """Returns min_qty, qty_step, and tick_size for a linear symbol."""
+    r = _session.get_instruments_info(category="linear", symbol=symbol)
     info = r["result"]["list"][0]
     lot = info["lotSizeFilter"]
     price_filter = info["priceFilter"]
     return {
-        "min_qty": float(lot["minOrderQty"]),
-        "qty_step": float(lot["qtyStep"]),
-        "tick_size": float(price_filter["tickSize"])
+        "min_qty":   float(lot["minOrderQty"]),
+        "qty_step":  float(lot["qtyStep"]),
+        "tick_size": float(price_filter["tickSize"]),
     }
 
 
-def get_wallet_balance_usdt(session):
-    """Fetches real-time available and total wallet balance defensively from Unified Trading Account."""
+def get_wallet_balance_usdt():
+    """Fetches real-time available and total wallet balance from Unified Trading Account."""
     def safe_float(val, default=0.0):
         if val is None:
             return default
@@ -131,22 +168,21 @@ def get_wallet_balance_usdt(session):
             return default
 
     try:
-        r = session.get_wallet_balance(accountType="UNIFIED", coin="USDT")
+        r = _session.get_wallet_balance(accountType="UNIFIED", coin="USDT")
         result_list = r.get("result", {}).get("list", [])
         if not result_list:
             return {"total_wallet_balance": 0.0, "available_balance": 0.0}
 
         account_data = result_list[0]
         coin_list = account_data.get("coin", [])
-        
+
         total_balance = safe_float(account_data.get("totalWalletBalance"))
         avail_balance = safe_float(account_data.get("totalAvailableBalance", total_balance))
-        
+
         if coin_list:
             coin_data = coin_list[0]
             coin_wallet = safe_float(coin_data.get("walletBalance"), total_balance)
-            coin_avail = safe_float(coin_data.get("availableToWithdraw"), coin_wallet)
-            
+            coin_avail  = safe_float(coin_data.get("availableToWithdraw"), coin_wallet)
             if coin_wallet > 0.0:
                 total_balance = coin_wallet
             if coin_avail > 0.0:
@@ -154,8 +190,305 @@ def get_wallet_balance_usdt(session):
 
         return {
             "total_wallet_balance": round(total_balance, 2),
-            "available_balance": round(avail_balance, 2)
+            "available_balance":    round(avail_balance, 2),
         }
     except Exception as e:
-        print(f"⚠️ Failed to parse Unified wallet balance defensively: {e}")
+        print(f"⚠️ Failed to parse Unified wallet balance: {e}")
         return {"total_wallet_balance": 0.0, "available_balance": 0.0}
+
+
+def get_positions():
+    """Returns all open linear positions with a non-zero size."""
+    r = _session.get_positions(category="linear", settleCoin="USDT")
+    if r.get("retCode", 0) != 0:
+        raise ValueError(f"Bybit error {r.get('retCode')}: {r.get('retMsg')}")
+    return [p for p in r["result"]["list"] if float(p.get("size", 0)) > 0]
+
+
+def has_active_position():
+    """Returns True if at least one open linear position exists."""
+    positions = get_positions()
+    for pos in positions:
+        symbol = pos.get("symbol", "?")
+        side   = pos.get("side", "?")
+        size   = float(pos.get("size", 0))
+        print(f"    📌  Active position: {symbol} {side} | size={size}")
+    return len(positions) > 0
+
+
+def get_closed_pnl(limit=50):
+    """Returns closed PnL records for linear contracts."""
+    r = _session.get_closed_pnl(category="linear", limit=limit)
+    if r.get("retCode") != 0:
+        raise ValueError(f"Bybit error {r.get('retCode')}: {r.get('retMsg')}")
+    return r.get("result", {}).get("list", [])
+
+
+def get_open_orders(symbol):
+    """Returns (dca_orders, tp_orders) for the given symbol."""
+    r = _session.get_open_orders(category="linear", symbol=symbol, limit=50)
+    if r.get("retCode", 0) != 0:
+        raise ValueError(f"Bybit error {r.get('retCode')}: {r.get('retMsg')}")
+    all_orders = r["result"]["list"]
+
+    dca_orders = []
+    tp_orders  = []
+    for o in all_orders:
+        is_reduce = o.get("reduceOnly") == True or str(o.get("reduceOnly", "")).lower() == "true"
+        if is_reduce:
+            tp_orders.append(o)
+        else:
+            dca_orders.append(o)
+    return dca_orders, tp_orders
+
+
+def detect_position_mode(symbol, direction):
+    """
+    Returns positionIdx based on whether the account is in Hedge or One-Way mode.
+    One-Way → 0. Hedge → 1 for LONG, 2 for SHORT.
+    """
+    try:
+        r = _session.get_positions(category="linear", symbol=symbol)
+        pos_list = r.get("result", {}).get("list", [])
+        if len(pos_list) > 1:
+            idx = 1 if direction == "LONG" else 2
+            print(f"    ℹ️  Hedge Mode detected. Using positionIdx={idx}")
+            return idx
+        else:
+            print(f"    ℹ️  One-Way Mode detected. Using positionIdx=0")
+            return 0
+    except Exception as e:
+        idx = 1 if direction == "LONG" else 2
+        print(f"    ⚠️  Failed to query position mode: {e}. Defaulting to Hedge Mode idx={idx}")
+        return idx
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# AUTHENTICATED WRITES — raw helpers
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def set_leverage(symbol, leverage):
+    """Syncs leverage on Bybit for a symbol. Handles 'already set' gracefully."""
+    print(f"⚙️   Syncing exchange leverage to {leverage}x for {symbol} ...")
+    try:
+        _session.set_leverage(
+            category="linear",
+            symbol=symbol,
+            buyLeverage=str(leverage),
+            sellLeverage=str(leverage),
+        )
+        print("    ✅ Exchange leverage synchronized successfully.")
+    except Exception as e:
+        if "110043" in str(e) or "leverage not modified" in str(e).lower():
+            print("    ℹ️  Exchange leverage is already configured correctly.")
+        else:
+            print(f"    ⚠️  Leverage sync warning: {e}")
+
+
+def cancel_order(symbol, order_id):
+    """Cancels a single order by ID."""
+    _session.cancel_order(category="linear", symbol=symbol, orderId=order_id)
+
+
+def cancel_all_orders(symbol):
+    """Cancels all open orders for a symbol."""
+    _session.cancel_all_orders(category="linear", symbol=symbol)
+
+
+def cancel_other_coin_orders(symbol):
+    """
+    Cancels all open orders on coins OTHER than symbol.
+    Orders on the same symbol are left untouched.
+    """
+    print(f"\n🔍  Checking for open orders on other coins …")
+    try:
+        response  = _session.get_open_orders(category="linear", settleCoin="USDT")
+        all_orders = response.get("result", {}).get("list", [])
+    except Exception as e:
+        print(f"    ⚠️  Could not fetch open orders: {e}")
+        return
+
+    other_orders = [o for o in all_orders if o.get("symbol") != symbol]
+    same_orders  = [o for o in all_orders if o.get("symbol") == symbol]
+
+    if same_orders:
+        print(f"    ℹ️  {len(same_orders)} existing order(s) found on {symbol} — keeping them.")
+    if not other_orders:
+        print(f"    ✅  No open orders found on other coins. Proceeding.")
+        return
+
+    other_symbols = sorted(set(o["symbol"] for o in other_orders))
+    print(f"    ⚠️  Found open orders on other coin(s): {', '.join(other_symbols)}")
+    print(f"    🧹  Cancelling {len(other_orders)} order(s) on other coins …")
+
+    cancelled, failed = 0, 0
+    for order in other_orders:
+        try:
+            _session.cancel_order(category="linear", symbol=order["symbol"], orderId=order["orderId"])
+            print(f"       ✅  Cancelled order {order['orderId']} on {order['symbol']}")
+            cancelled += 1
+        except Exception as e:
+            print(f"       ❌  Failed to cancel order {order['orderId']} on {order['symbol']}: {e}")
+            failed += 1
+
+    print(f"    🏁  Cleanup complete — {cancelled} cancelled, {failed} failed.")
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# SIZING HELPERS
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _round_step(value, step):
+    """Round value DOWN to nearest step."""
+    factor = 1 / step
+    return math.floor(value * factor) / factor
+
+
+def _format_qty(qty, qty_step):
+    """Format qty string with correct decimal places."""
+    if qty_step >= 1:
+        return str(int(qty))
+    decimals = len(str(qty_step).rstrip("0").split(".")[-1])
+    return f"{qty:.{decimals}f}"
+
+
+def _round_price(p, tick_size):
+    return round(math.floor(p / tick_size) * tick_size, len(str(tick_size).split(".")[-1]))
+
+
+def _round_qty(q, qty_step):
+    factor = 1 / qty_step
+    return round(math.floor(q * factor) / factor, len(str(qty_step).split(".")[-1]))
+
+
+def calc_qty(entry_price, leverage, order_size_usd, min_qty, qty_step):
+    """Calculates order quantity from margin, leverage, and price."""
+    position_size = order_size_usd * leverage
+    if position_size < 5.0:
+        print(f"    ⚠️  Position value (${round(position_size, 2)}) is below Bybit's 5 USDT minimum.")
+        print("    ⚡  Auto-scaling position value to 5.1 USDT.")
+        position_size = 5.1
+    raw_qty = position_size / entry_price
+    qty = _round_step(raw_qty, qty_step)
+    if qty < min_qty:
+        qty = min_qty
+    return qty
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# BUSINESS-LEVEL PLACEMENT FUNCTIONS
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def place_entry_order(symbol, direction, entry, tp, qty, qty_step, position_idx):
+    """
+    Places the initial entry limit order with an attached partial TP.
+    TP order type is controlled by TP_ORDER_TYPE in config.
+    Returns the raw Bybit API result dict.
+    """
+    side     = "Buy" if direction == "LONG" else "Sell"
+    qty_str  = _format_qty(qty, qty_step)
+
+    tp_params = {}
+    if tp and tp > 0:
+        if TP_ORDER_TYPE == "Market":
+            tp_params = {
+                "takeProfit":   str(tp),
+                "tpTriggerBy":  "MarkPrice",
+                "tpslMode":     "Partial",
+                "tpOrderType":  "Market",
+            }
+        else:  # Limit
+            tp_params = {
+                "takeProfit":   str(tp),
+                "tpTriggerBy":  "MarkPrice",
+                "tpslMode":     "Partial",
+                "tpOrderType":  "Limit",
+                "tpLimitPrice": str(tp),
+            }
+
+    return _session.place_order(
+        category="linear",
+        symbol=symbol,
+        side=side,
+        orderType="Limit",
+        qty=qty_str,
+        price=str(entry),
+        timeInForce="GTC",
+        positionIdx=position_idx,
+        **tp_params,
+    )
+
+
+def place_dca_order(symbol, side, position_idx, dca_price, tp_price, dca_qty, qty_step):
+    """
+    Places a DCA safety limit entry order with an embedded partial TP.
+    TP order type is controlled by TP_ORDER_TYPE in config.
+    Returns the raw Bybit API result dict.
+    """
+    qty_str = _format_qty(dca_qty, qty_step)
+
+    if TP_ORDER_TYPE == "Market":
+        tp_params = {
+            "takeProfit":   str(tp_price),
+            "tpTriggerBy":  "MarkPrice",
+            "tpslMode":     "Partial",
+            "tpOrderType":  "Market",
+        }
+    else:  # Limit
+        tp_params = {
+            "takeProfit":   str(tp_price),
+            "tpTriggerBy":  "MarkPrice",
+            "tpslMode":     "Partial",
+            "tpOrderType":  "Limit",
+            "tpLimitPrice": str(tp_price),
+        }
+
+    return _session.place_order(
+        category="linear",
+        symbol=symbol,
+        side=side,
+        orderType="Limit",
+        qty=qty_str,
+        price=str(dca_price),
+        positionIdx=position_idx,
+        timeInForce="GTC",
+        **tp_params,
+    )
+
+
+def place_tp_order(symbol, tp_close_side, position_idx, p_price, p_qty, qty_step):
+    """
+    Places a standalone reduceOnly TP close order.
+    TP order type is controlled by TP_ORDER_TYPE in config.
+    Returns the raw Bybit API result dict.
+    """
+    qty_str = _format_qty(p_qty, qty_step)
+
+    return _session.place_order(
+        category="linear",
+        symbol=symbol,
+        side=tp_close_side,
+        orderType=TP_ORDER_TYPE,
+        qty=qty_str,
+        price=str(p_price) if TP_ORDER_TYPE == "Limit" else None,
+        positionIdx=position_idx,
+        reduceOnly=True,
+        timeInForce="GTC" if TP_ORDER_TYPE == "Limit" else "IOC",
+    )
+
+
+def place_market_close(symbol, close_side, position_idx, size):
+    """
+    Places an emergency market close order for the full position size.
+    Always market — this is never toggled.
+    Returns the raw Bybit API result dict.
+    """
+    return _session.place_order(
+        category="linear",
+        symbol=symbol,
+        side=close_side,
+        orderType="Market",
+        qty=str(size),
+        positionIdx=position_idx,
+        reduceOnly=True,
+    )

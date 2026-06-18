@@ -19,10 +19,7 @@ import time
 import traceback
 from datetime import datetime, timezone
 
-from pybit.unified_trading import HTTP
-import config
-
-from core import screener
+from core import exchange, screener
 from flow import gemini_screen, order, pm
 
 # ── Config ────────────────────────────────────────────────────────────────────
@@ -37,40 +34,13 @@ def now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
 
-def make_session():
-    bybit_api_key    = getattr(config, "BYBIT_API_KEY",    getattr(config, "API_KEY",    None))
-    bybit_api_secret = getattr(config, "BYBIT_API_SECRET", getattr(config, "API_SECRET", None))
-    if not bybit_api_key or not bybit_api_secret:
-        raise RuntimeError("Bybit API keys missing in config.py")
-    return HTTP(testnet=getattr(config, "TESTNET", False), api_key=bybit_api_key, api_secret=bybit_api_secret)
-
-
-def has_active_position(session):
-    """
-    Returns True if there is at least one open linear position with a non-zero size.
-    Raises on API failure so the caller can handle it defensively.
-    """
-    response = session.get_positions(category="linear", settleCoin="USDT")
-    if response.get("retCode", 0) != 0:
-        raise ValueError(f"Bybit error {response.get('retCode')}: {response.get('retMsg')}")
-    positions = response.get("result", {}).get("list", [])
-    for pos in positions:
-        size = float(pos.get("size", 0))
-        if size > 0:
-            symbol = pos.get("symbol", "?")
-            side   = pos.get("side", "?")
-            print(f"    📌  Active position: {symbol} {side} | size={size}")
-            return True
-    return False
-
-
 def sleep_until_next_tick(interval_seconds):
     """
     Sleep until the next wall-clock multiple of interval_seconds.
     e.g. with interval=300, ticks land at :00, :05, :10, :15 … regardless
     of how long the previous cycle took.
     """
-    now_ts   = time.time()
+    now_ts    = time.time()
     next_tick = (now_ts // interval_seconds + 1) * interval_seconds
     sleep_for = next_tick - now_ts
     next_dt   = datetime.fromtimestamp(next_tick, tz=timezone.utc).strftime("%H:%M:%S UTC")
@@ -149,7 +119,7 @@ def main():
     print("  Press Ctrl+C to stop.\n")
 
     cycle        = 0
-    last_pm_time = 0.0   # epoch seconds of last PM run
+    last_pm_time = 0.0
 
     while True:
         cycle += 1
@@ -157,16 +127,9 @@ def main():
         print(f"  ⏱️   CYCLE #{cycle} — {now()}")
         print(f"{'─'*55}")
 
-        try:
-            session = make_session()
-        except RuntimeError as e:
-            print(f"  ❌  Session error: {e}")
-            sleep_until_next_tick(CHECK_INTERVAL_SECONDS)
-            continue
-
         print(f"\n  🔎  Checking for active positions …")
         try:
-            active = has_active_position(session)
+            active = exchange.has_active_position()
 
             if active:
                 elapsed_since_pm = time.time() - last_pm_time
