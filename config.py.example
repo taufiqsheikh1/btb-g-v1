@@ -7,15 +7,14 @@ BYBIT_API_SECRET = "xxx"
 
 # Google Gemini API
 GEMINI_API_KEY = "xxx"
-GEMINI_MODEL   = "gemini-2.0-flash-lite"  # Change here to update all modules at once
+GEMINI_MODEL   = "gemini-3.1-flash-lite"  # Change here to update all modules at once
+
+# Trading settings
+LEVERAGE        = 25     # Fallback leverage (Gemini sets this dynamically)
+ORDER_SIZE_PCT  = 0.25   # Margin per trade as % of wallet balance (e.g. 0.25 = 0.25%)
 
 # Testnet mode — set True for paper trading, False for live
 TESTNET = True
-
-# Trading settings
-LEVERAGE       = 25      # Fallback leverage (Gemini sets this dynamically)
-ORDER_SIZE_USD = 0.21    # Margin per trade in USD
-ACCOUNT_SIZE   = 100     # Total account size in USD — update manually after deposits/withdrawals
 
 # Partial TP order type — controls how all take-profit orders are placed
 # "Limit"  → passive fill at the target price (default, avoids slippage)

@@ -110,13 +110,12 @@ BYBIT_API_SECRET = "your_bybit_secret"
 GEMINI_API_KEY   = "your_gemini_key"
 GEMINI_MODEL     = "gemini-2.0-flash-lite"
 
-TESTNET          = True          # True = paper trading, False = live
+TESTNET          = True     # True = paper trading, False = live
 
-LEVERAGE         = 25            # Fallback leverage (Gemini overrides this dynamically)
-ORDER_SIZE_USD   = 0.25          # Margin per trade in USD
-ACCOUNT_SIZE     = 100           # Total account size in USD
+LEVERAGE         = 25       # Fallback leverage (Gemini overrides this dynamically)
+ORDER_SIZE_PCT   = 0.25     # Margin per trade as % of wallet balance (e.g. 0.25 = 0.25%)
 
-TP_ORDER_TYPE    = "Limit"       # "Limit" or "Market" — applies to all TP orders
+TP_ORDER_TYPE    = "Limit"  # "Limit" or "Market" — applies to all TP orders
 ```
 
 Switch to live trading: set `TESTNET = False`. All exchange connections update automatically.
@@ -125,13 +124,17 @@ Switch to live trading: set `TESTNET = False`. All exchange connections update a
 
 ## Position Sizing
 
-`ORDER_SIZE_USD` should be **0.25% or less** of `ACCOUNT_SIZE`.
+Order size is calculated dynamically each cycle — no static USD amount in config.
+
+`ORDER_SIZE_PCT` sets the margin per trade as a percentage of your live Unified Trading wallet balance. At the start of each SGSO cycle, `gemini_screen.py` fetches the current wallet balance, calculates `order_size_usd = balance × (ORDER_SIZE_PCT / 100)`, and writes it into `gemini_decision.json`. `order.py` reads this value to calculate quantity. `pm.py` reads it from `last_order.json` to size all DCA tiers consistently.
+
+Set `ORDER_SIZE_PCT` to **0.25 or less**.
 
 The No-SL DCA strategy needs free margin available to deploy rescue grids. An oversized initial entry leaves no room to average down.
 
-> Example: $100 account → `ORDER_SIZE_USD = 0.25`
+> Example: $100 wallet → `ORDER_SIZE_PCT = 0.25` → $0.25 margin per trade
 
-If `ORDER_SIZE_USD × leverage` falls below Bybit's $5 minimum, the bot scales the quantity up automatically.
+If the calculated margin × leverage falls below Bybit's $5 minimum, the bot scales quantity up automatically.
 
 ---
 
@@ -273,7 +276,7 @@ DCA tiers are spaced minimum 0.5× ATR apart from the mark price. Total DCA allo
 TP management fires only when **both** conditions are met:
 
 1. At least 60 minutes have passed since the last TP run (persisted in `logs/pm_state.json` — survives restarts)
-2. Position notional ≥ 2 × (`ORDER_SIZE_USD` × leverage) — meaning at least one DCA has filled
+2. Position notional ≥ 2 × (`order_size_usd` × leverage) — meaning at least one DCA has filled
 
 When it fires, Gemini receives:
 - Full position state (size, entry, mark price, PnL)
@@ -322,7 +325,7 @@ All files are in the `logs/` folder. Never edit manually.
 ## Disclaimer
 
 - **No Stop-Loss** — This strategy relies on AI-managed DCA to exit drawdowns. A sudden, sustained adverse move can result in liquidation.
-- **High Leverage** — Up to 100x. Always use the 0.25% margin sizing guideline.
+- **High Leverage** — Up to 100x. Always keep `ORDER_SIZE_PCT` at 0.25 or below.
 - **AI Dependency** — Gemini rate limits or outages will stall decisions. Exponential backoff is implemented but prolonged outages pause the loop.
 - **Test First** — Always run on Bybit Testnet (`TESTNET = True`) before going live.
 

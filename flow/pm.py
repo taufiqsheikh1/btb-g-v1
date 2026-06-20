@@ -52,23 +52,41 @@ def log_risk_action(symbol, action, size, price, reason):
 # ── LEVERAGE LOADING ──────────────────────────────────────────────────────────
 
 def load_trade_leverage(config_leverage):
-    """Derives the leverage that was ACTUALLY used to open the initial position."""
-    original_leverage = None
-    for artifact, key in [(LAST_ORDER, "leverage"), (GEMINI_DECISION, "leverage")]:
+    """Derives the leverage and order_size_usd that were used to open the initial position."""
+    original_leverage  = None
+    order_size_usd     = None
+
+    for artifact, lev_key, size_key in [
+        (LAST_ORDER,       "leverage", "order_size_usd"),
+        (GEMINI_DECISION,  "leverage", "margin_size_usd"),
+    ]:
         try:
             with open(artifact) as f:
                 data = json.load(f)
-                val = data.get(key)
-                if val and int(float(val)) > 0:
-                    original_leverage = int(float(val))
-                    print(f"📂 Trade leverage loaded from {artifact}: {original_leverage}x")
-                    break
+                if original_leverage is None:
+                    val = data.get(lev_key)
+                    if val and int(float(val)) > 0:
+                        original_leverage = int(float(val))
+                        print(f"📂 Trade leverage loaded from {artifact}: {original_leverage}x")
+                if order_size_usd is None:
+                    sz = data.get(size_key)
+                    if sz and float(sz) > 0:
+                        order_size_usd = float(sz)
+                        print(f"📂 Order size loaded from {artifact}: ${order_size_usd}")
         except (FileNotFoundError, Exception):
             pass
+
     if original_leverage is None and config_leverage:
         original_leverage = int(config_leverage)
         print(f"📂 Trade leverage fallback to config.LEVERAGE: {original_leverage}x")
-    return original_leverage
+
+    if order_size_usd is None:
+        # Last-resort fallback: use ORDER_SIZE_PCT against a default $100 balance
+        order_size_pct = getattr(config, "ORDER_SIZE_PCT", 0.25)
+        order_size_usd = round(100 * (order_size_pct / 100), 4)
+        print(f"⚠️  order_size_usd not found in artifacts — fallback: ${order_size_usd}")
+
+    return original_leverage, order_size_usd
 
 
 # ── PM STATE (persists last_tp_run across restarts) ──────────────────────────
@@ -481,14 +499,13 @@ def manage_tp_orders(symbol, side, position_idx, active_tp_orders, total_active_
 # ── MAIN ──────────────────────────────────────────────────────────────────────
 
 def execute_strategy():
-    order_size_usd  = getattr(config, "ORDER_SIZE_USD", getattr(config, "MARGIN_SIZE_USD", 1.0))
     config_leverage = getattr(config, "LEVERAGE", None)
 
     if not getattr(config, "BYBIT_API_KEY", None) or not getattr(config, "BYBIT_API_SECRET", None):
         print("❌ Bybit credentials missing. Update config.py first.")
         return
 
-    original_leverage = load_trade_leverage(config_leverage)
+    original_leverage, order_size_usd = load_trade_leverage(config_leverage)
 
     # ── Load persistent PM state ──────────────────────────────────────────────
     pm_state = load_pm_state()

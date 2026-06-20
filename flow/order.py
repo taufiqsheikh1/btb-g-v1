@@ -15,9 +15,6 @@ import config
 from core import exchange
 from paths import GEMINI_DECISION, LAST_ORDER
 
-ORDER_SIZE_USD = getattr(config, "ORDER_SIZE_USD", 1)
-
-
 def run(auto=False):
     """
     auto=False → interactive mode (manual confirmation prompt).
@@ -34,11 +31,12 @@ def run(auto=False):
         print(f"⛔  Last Gemini verdict was SKIP. Reason: {decision.get('reason')}")
         return None
 
-    symbol    = decision["symbol"]
-    direction = decision["direction"]
-    entry     = float(decision["entry"])
-    tp        = float(decision["tp"])
-    leverage  = int(decision.get("leverage", 10))
+    symbol         = decision["symbol"]
+    direction      = decision["direction"]
+    entry          = float(decision["entry"])
+    tp             = float(decision["tp"])
+    leverage       = int(decision.get("leverage", 10))
+    order_size_usd = float(decision.get("margin_size_usd", 1.0))
 
     if not getattr(config, "BYBIT_API_KEY", None) or not getattr(config, "BYBIT_API_SECRET", None):
         print("❌  Bybit API keys missing in config.py.")
@@ -59,7 +57,7 @@ def run(auto=False):
         return None
 
     # Calculate quantity
-    qty = exchange.calc_qty(entry, leverage, ORDER_SIZE_USD, min_qty, qty_step)
+    qty = exchange.calc_qty(entry, leverage, order_size_usd, min_qty, qty_step)
 
     # Detect position mode (Hedge vs One-Way)
     position_idx = exchange.detect_position_mode(symbol, direction)
@@ -99,16 +97,17 @@ def run(auto=False):
         print(f"    Order ID : {order_id}")
 
         last_order = {
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "order_id":  order_id,
-            "symbol":    symbol,
-            "direction": direction,
-            "entry":     entry,
-            "sl":        0.0,
-            "tp":        tp,
-            "qty":       str(qty),
-            "leverage":  leverage,
-            "status":    "open",
+            "timestamp":      datetime.now(timezone.utc).isoformat(),
+            "order_id":       order_id,
+            "symbol":         symbol,
+            "direction":      direction,
+            "entry":          entry,
+            "sl":             0.0,
+            "tp":             tp,
+            "qty":            str(qty),
+            "leverage":       leverage,
+            "order_size_usd": order_size_usd,
+            "status":         "open",
         }
         with open(LAST_ORDER, "w") as f:
             json.dump(last_order, f, indent=2)

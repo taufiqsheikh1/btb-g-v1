@@ -19,8 +19,6 @@ from core import exchange, analysis
 from core.gemini import ask_gemini, ask_gemini_structured
 from paths import SCREENER_OUTPUT, GEMINI_DECISION
 
-ORDER_SIZE_USD = getattr(config, "ORDER_SIZE_USD", 1)
-ACCOUNT_SIZE   = getattr(config, "ACCOUNT_SIZE", 100)
 MIN_RR         = 1.8
 MIN_CONFIDENCE = 60
 
@@ -195,6 +193,14 @@ def run():
         print("⛔  No coins passed screener. Cannot trade.")
         return None
 
+    # ── Fetch live wallet balance and calculate order size ────────────────────
+    order_size_pct = getattr(config, "ORDER_SIZE_PCT", 0.25)
+    print(f"💰  Fetching wallet balance for order sizing ({order_size_pct}%) …")
+    balance_info   = exchange.get_wallet_balance_usdt()
+    wallet_balance = balance_info["total_wallet_balance"]
+    order_size_usd = round(wallet_balance * (order_size_pct / 100), 4)
+    print(f"    Wallet: ${wallet_balance} | Order size: ${order_size_usd} USDT ({order_size_pct}%)")
+
     print(f"✅  BTC regime: {btc['regime']}")
 
     # ── Enrich top 5 candidates ───────────────────────────────────────────────
@@ -303,7 +309,7 @@ def run():
         "tp":                tp,
         "leverage":          leverage,
         "confidence":        confidence,
-        "margin_size_usd":   ORDER_SIZE_USD,
+        "margin_size_usd":   order_size_usd,
         "target_return_pct": "30% - 40%",
         "why_chosen":        trade_choice.get("why_chosen"),
         "thesis":            thesis,
