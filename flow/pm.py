@@ -26,13 +26,15 @@ from datetime import datetime, timezone
 import config
 from core import exchange, indicators
 from core.gemini import ask_gemini_structured
-from paths import LAST_ORDER, GEMINI_DECISION, PM_HISTORY
+from paths import LAST_ORDER, GEMINI_DECISION, PM_HISTORY, PM_STATE
 
 # ── CONFIGURATION & LIMITS ────────────────────────────────────────────────────
 
 MAX_DCA_TIERS           = 3     # Maximum number of scaling safety levels allowed
 DCA_MIN_DISTANCE_ATR    = 0.5   # Minimum ATR multiples between mark price and DCA entry
 MAX_TOTAL_ALLOCATION_USD = 25.0  # Absolute guardrail to prevent runaway exposure
+TP_RECALIBRATE_INTERVAL = 3600  # Seconds between TP recalibrations (1 hour)
+TP_MIN_UNITS            = 2     # Minimum filled units before TP management activates
 
 
 # ── LOGGING ───────────────────────────────────────────────────────────────────
@@ -67,6 +69,23 @@ def load_trade_leverage(config_leverage):
         original_leverage = int(config_leverage)
         print(f"📂 Trade leverage fallback to config.LEVERAGE: {original_leverage}x")
     return original_leverage
+
+
+# ── PM STATE (persists last_tp_run across restarts) ──────────────────────────
+
+def load_pm_state():
+    """Loads persistent PM state from logs/pm_state.json. Returns defaults if missing."""
+    try:
+        with open(PM_STATE) as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {"last_tp_run": 0}
+
+
+def save_pm_state(state):
+    """Saves PM state to logs/pm_state.json."""
+    with open(PM_STATE, "w") as f:
+        json.dump(state, f, indent=2)
 
 
 # ── GEMINI CONSULTATIONS ──────────────────────────────────────────────────────
@@ -157,62 +176,89 @@ Return:
     return decision
 
 
-def consult_gemini_tp(symbol, side, total_active_qty, unit_qty, active_units_count,
-                      entry_price, mark_price, original_leverage, unrealized_pnl, pnl_pct,
-                      atr_15m, rsi_15m, highs, lows, bid_ratio, order_size_usd):
-    """Consults Gemini for standalone TP exit targets."""
-    tp_prompt = f"""You are a precise scalping exit strategist. An active leveraged position has no close orders protecting it and needs standalone take-profit limit orders placed now.
+def consult_gemini_tp_recalibrate(symbol, side, total_active_qty, unit_qty,
+                                   active_units_count, entry_price, mark_price,
+                                   original_leverage, unrealized_pnl, pnl_pct,
+                                   existing_tp_orders, atr_15m, rsi_15m,
+                                   highs, lows, bid_ratio, order_size_usd):
+    """
+    Hourly TP recalibration consultation. Sends full position state, existing TP
+    orders, and live market data to Gemini and asks whether TPs should stay as-is
+    or be replaced with new prices.
+    """
+    existing_tp_summary = []
+    for o in existing_tp_orders:
+        existing_tp_summary.append({
+            "price": float(o.get("price", 0)),
+            "qty":   float(o.get("qty", 0)),
+        })
 
-POSITION:
+    prompt = f"""You are a precise scalping exit strategist performing an hourly review of active take-profit orders on a leveraged position.
+
+Your job is to assess whether the existing TP orders are still well-placed relative to current market structure, or whether they should be replaced with better-calibrated targets.
+
+POSITION STATE:
 - Symbol: {symbol}
 - Direction: {"LONG (Buy)" if side == "Buy" else "SHORT (Sell)"}
-- Total Position Size: {total_active_qty} units
+- Total Position Size: {total_active_qty} units across {active_units_count} filled layers
 - Layer Unit Size: {unit_qty} units (= {order_size_usd} margin at {original_leverage}x)
-- Number of Active Layers: {active_units_count}
 - Average Entry Price: {entry_price}
 - Current Mark Price: {mark_price}
 - Leverage: {original_leverage}x
 - Unrealized PnL: {unrealized_pnl} USDT ({pnl_pct:.2f}% on margin)
 
+WALLET:
+- Total Wallet Balance: (available in context)
+- Margin at risk: {round(total_active_qty * entry_price / original_leverage, 4)} USDT
+
+EXISTING TP ORDERS (currently live on exchange):
+{json.dumps(existing_tp_summary, indent=2) if existing_tp_summary else "None"}
+
 MARKET CONTEXT:
-- 15m ATR: {atr_15m} ({(atr_15m/mark_price)*100:.3f}% of price)
+- 15m ATR: {atr_15m} ({(atr_15m / mark_price) * 100:.3f}% of price) — volatility ruler
 - 15m RSI: {rsi_15m}
 - Recent Swing Highs (resistance): {highs}
 - Recent Swing Lows (support): {lows}
-- Orderbook Bid/Ask Depth Ratio: {bid_ratio:.2f}
+- Orderbook Bid/Ask Depth Ratio: {bid_ratio:.2f} (>0.5 = bid-heavy, <0.5 = ask-heavy)
 
 YOUR TASK:
-Place {active_units_count} independent take-profit exit prices — one per active layer — as reduceOnly orders to close this position in layers.
+Review the existing TP orders against current structure. Decide:
+- HOLD: Existing TPs are still well-placed. Price targets remain structurally valid. No action needed.
+- REPLACE: Existing TPs are stale, wrongly priced, or structure has shifted enough that better targets exist. Provide {active_units_count} replacement prices.
 
-Rules:
-- Each TP must be on the profitable side of the current mark price: above mark for LONG, below mark for SHORT.
-- Price each TP at a structurally meaningful level: nearest local resistance cluster for LONG, nearest support for SHORT. Use the swing highs/lows and ATR context — do not just add a fixed offset.
-- Stagger the targets so each layer exits at a progressively better price (ascending staircase for LONG, descending for SHORT). Layers deeper in profit can target further structure.
-- Do not cluster all exits at the same price. Each level must be distinct and serve an independent structural purpose.
-- If the position is in drawdown and a minor bounce is structurally capped, it is acceptable to set early layers near breakeven or at a small loss to reduce exposure.
+Rules for REPLACE targets:
+- One target per active layer, ordered nearest to furthest from current mark price.
+- Each target must be on the profitable side: above mark for LONG, below mark for SHORT.
+- Price at structurally meaningful levels — resistance clusters for LONG, support for SHORT.
+- Stagger targets as an ascending staircase (LONG) or descending staircase (SHORT). No clustering.
+- If in drawdown and bounce is capped, it is acceptable to set near-breakeven targets to reduce exposure.
 
-Return exactly {active_units_count} target prices in the "tp_targets" array, ordered from nearest to furthest from current mark price.
+Return:
+- "action": "HOLD" or "REPLACE"
+- "tp_targets": array of {active_units_count} prices (required if REPLACE, empty if HOLD)
+- "reason": specific explanation citing ATR, RSI, swing levels, and why existing TPs are valid or stale
 """
 
-    tp_system = "You are a surgical scalping exit engine. Your only job is pricing independent layer exits at structurally sound levels. Be precise, be realistic, and account for current momentum and market structure."
+    system = "You are a surgical scalping exit engine performing an hourly TP audit. Be precise and realistic. Only recommend REPLACE when structure has genuinely shifted enough to warrant it."
 
-    tp_schema = {
+    schema = {
         "type": "OBJECT",
         "properties": {
+            "action":     {"type": "STRING", "enum": ["HOLD", "REPLACE"]},
             "tp_targets": {"type": "ARRAY", "items": {"type": "NUMBER"}},
             "reason":     {"type": "STRING"},
         },
-        "required": ["tp_targets", "reason"],
+        "required": ["action", "tp_targets", "reason"],
     }
 
+    print("🧠 Consulting Gemini for hourly TP recalibration...")
     try:
-        result = ask_gemini_structured(tp_prompt, system=tp_system, schema=tp_schema)
-        print(f"   🧠 Gemini TP targets: {result.get('tp_targets', [])}")
-        print(f"   Reason: {result.get('reason', '')}")
+        result = ask_gemini_structured(prompt, system=system, schema=schema)
+        print(f"   Verdict: {result.get('action')} | Reason: {result.get('reason', '')}")
         return result
     except Exception as e:
-        print(f"⚠️ TP Gemini call failed: {e}. Building fallback targets from ATR structure.")
-        return {"tp_targets": [], "reason": f"Fallback due to Gemini failure: {str(e)}"}
+        print(f"⚠️ TP recalibration Gemini call failed: {e}. Defaulting to HOLD.")
+        return {"action": "HOLD", "tp_targets": [], "reason": f"Fallback to HOLD due to error: {e}"}
 
 
 # ── RISK ACTIONS ──────────────────────────────────────────────────────────────
@@ -305,42 +351,48 @@ def execute_replace_grid(symbol, side, position_idx, open_dca_orders, dca_tiers,
     return deployed_dca_orders
 
 
-def audit_and_deploy_tp(symbol, side, position_idx, active_tp_orders, total_active_qty,
-                        unit_qty, active_units_count, entry_price, mark_price,
-                        original_leverage, unrealized_pnl, pnl_pct, atr_15m, rsi_15m,
-                        highs, lows, bid_ratio, order_size_usd, min_qty, qty_step, tick_size):
-    """Audits standalone TP coverage and deploys exit targets if missing."""
-    print("\n📋 Auditing standalone TP coverage for active position...")
-
+def manage_tp_orders(symbol, side, position_idx, active_tp_orders, total_active_qty,
+                     unit_qty, active_units_count, entry_price, mark_price,
+                     original_leverage, unrealized_pnl, pnl_pct, atr_15m, rsi_15m,
+                     highs, lows, bid_ratio, order_size_usd, min_qty, qty_step, tick_size):
+    """
+    Hourly TP recalibration. Sends full position state, existing TP orders, and live
+    market data to Gemini. Cancels and redeploys TPs if Gemini says REPLACE,
+    leaves them untouched if HOLD.
+    """
     tp_close_side = "Sell" if side == "Buy" else "Buy"
 
-    # Filter reduceOnly orders on the correct closing side
     directional_tp_orders = [
         o for o in active_tp_orders
         if o.get("side") == tp_close_side and
            (o.get("reduceOnly") == True or str(o.get("reduceOnly", "")).lower() == "true")
     ]
 
-    covered_tp_qty = exchange._round_qty(
-        sum(float(o.get("qty", 0.0)) for o in directional_tp_orders), qty_step
-    )
+    print(f"\n📋 Hourly TP recalibration — {len(directional_tp_orders)} existing standalone TP order(s) found.")
 
-    if covered_tp_qty > 0:
-        print(f"✅ Existing TP coverage detected: {covered_tp_qty} units across "
-              f"{len(directional_tp_orders)} order(s). Leaving untouched.")
+    decision    = consult_gemini_tp_recalibrate(
+        symbol, side, total_active_qty, unit_qty, active_units_count,
+        entry_price, mark_price, original_leverage, unrealized_pnl, pnl_pct,
+        directional_tp_orders, atr_15m, rsi_15m, highs, lows, bid_ratio, order_size_usd,
+    )
+    action      = decision.get("action", "HOLD")
+    raw_targets = decision.get("tp_targets", [])
+    tp_reason   = decision.get("reason", "")
+
+    if action == "HOLD":
+        print("✅ Gemini: existing TPs are well-placed. No changes made.")
         return
 
-    print(f"⚠️  No standalone TP coverage found for {side} position "
-          f"({total_active_qty} units). Consulting Gemini for exit targets...")
+    # REPLACE — cancel all existing standalone TPs first
+    print(f"🔄 Gemini: replacing TP orders. Cancelling {len(directional_tp_orders)} existing order(s)...")
+    for o in directional_tp_orders:
+        try:
+            exchange.cancel_order(symbol, o["orderId"])
+            time.sleep(0.1)
+        except Exception as ex:
+            print(f"   ⚠️ Failed to cancel TP order {o.get('orderId')}: {ex}")
 
-    tp_decision    = consult_gemini_tp(symbol, side, total_active_qty, unit_qty,
-                                       active_units_count, entry_price, mark_price,
-                                       original_leverage, unrealized_pnl, pnl_pct,
-                                       atr_15m, rsi_15m, highs, lows, bid_ratio, order_size_usd)
-    raw_tp_targets = tp_decision.get("tp_targets", [])
-    tp_reason      = tp_decision.get("reason", "")
-
-    # Build TP grid
+    # Build new TP grid from Gemini's targets
     qty_step_int_factor    = round(1 / qty_step)
     total_active_units_int = round(total_active_qty * qty_step_int_factor)
     unit_qty_int           = round(unit_qty * qty_step_int_factor)
@@ -358,20 +410,19 @@ def audit_and_deploy_tp(symbol, side, position_idx, active_tp_orders, total_acti
                           len(str(qty_step).split(".")[-1]))
 
         if layer_qty < min_qty:
-            print(f"   ⚠️ Layer {layer_idx+1}: computed qty {layer_qty} < min_qty {min_qty}. Skipping.")
+            print(f"   ⚠️ Layer {layer_idx + 1}: computed qty {layer_qty} < min_qty {min_qty}. Skipping.")
             continue
 
         p_price = 0.0
-        if layer_idx < len(raw_tp_targets):
-            candidate = exchange._round_price(float(raw_tp_targets[layer_idx]), tick_size)
+        if layer_idx < len(raw_targets):
+            candidate = exchange._round_price(float(raw_targets[layer_idx]), tick_size)
             if side == "Buy" and candidate > mark_price:
                 p_price = candidate
             elif side == "Sell" and candidate < mark_price:
                 p_price = candidate
             else:
-                print(f"   ⚠️ Layer {layer_idx+1}: Gemini TP {candidate} wrong side of mark {mark_price}. Using fallback.")
+                print(f"   ⚠️ Layer {layer_idx + 1}: Gemini target {candidate} wrong side of mark {mark_price}. Using ATR fallback.")
 
-        # ATR-based fallback if Gemini target invalid or missing
         if p_price <= 0.0:
             scaling_multiplier = 1.0 + (layer_idx * 0.5)
             if side == "Buy":
@@ -391,7 +442,6 @@ def audit_and_deploy_tp(symbol, side, position_idx, active_tp_orders, total_acti
         allocated_units_int += layer_units_int
 
     # Staircase de-duplication
-    print("🪜 Spreading TP targets into granular staircase...")
     seen_prices = {}
     for idx, tp_item in enumerate(tp_grid):
         raw_price = tp_item["tp_price"]
@@ -404,11 +454,9 @@ def audit_and_deploy_tp(symbol, side, position_idx, active_tp_orders, total_acti
         else:
             seen_prices[raw_price] = 0
 
-    # Sort: ascending for LONG, descending for SHORT
     tp_grid.sort(key=lambda x: x["tp_price"], reverse=(side == "Sell"))
 
-    # Deploy standalone TP orders
-    print(f"🔄 Deploying {len(tp_grid)} standalone TP close orders "
+    print(f"🔄 Deploying {len(tp_grid)} recalibrated TP order(s) "
           f"({tp_close_side}, reduceOnly, {exchange.TP_ORDER_TYPE})...")
     for idx, tp_item in enumerate(tp_grid):
         p_qty   = exchange._round_qty(tp_item["qty"], qty_step)
@@ -416,18 +464,18 @@ def audit_and_deploy_tp(symbol, side, position_idx, active_tp_orders, total_acti
         if p_qty < min_qty:
             p_qty = min_qty
 
-        print(f"   [TP Layer {idx+1}] Placing: {p_qty} units at {p_price} (reduceOnly=True)...")
+        print(f"   [TP {idx + 1}] {p_qty} units at {p_price} (reduceOnly=True)...")
         try:
             r = exchange.place_tp_order(symbol, tp_close_side, position_idx, p_price, p_qty, qty_step)
             time.sleep(0.1)
             if r.get("retCode") == 0:
-                print(f"      ✅ [TP Layer {idx+1}] Placed at {p_price}!")
-                log_risk_action(symbol, f"STANDALONE_TP_{idx+1}", p_qty, p_price,
-                                f"Gap-fill {exchange.TP_ORDER_TYPE} TP. {tp_reason}")
+                print(f"      ✅ Placed at {p_price}")
+                log_risk_action(symbol, f"TP_RECALIBRATE_{idx + 1}", p_qty, p_price,
+                                f"Hourly recalibration. {tp_reason}")
             else:
-                print(f"      ⚠️ [TP Layer {idx+1}] Rejected: {r.get('retMsg')} (Code: {r.get('retCode')})")
+                print(f"      ⚠️ Rejected: {r.get('retMsg')} (Code: {r.get('retCode')})")
         except Exception as ex:
-            print(f"      ❌ Failed to place TP order {idx+1}: {ex}")
+            print(f"      ❌ Failed to place TP order {idx + 1}: {ex}")
 
 
 # ── MAIN ──────────────────────────────────────────────────────────────────────
@@ -441,6 +489,9 @@ def execute_strategy():
         return
 
     original_leverage = load_trade_leverage(config_leverage)
+
+    # ── Load persistent PM state ──────────────────────────────────────────────
+    pm_state = load_pm_state()
 
     # ── Fetch active positions ────────────────────────────────────────────────
     print("📡 Auditing active positions on exchange...")
@@ -570,13 +621,34 @@ def execute_strategy():
             min_qty, qty_step, tick_size,
         )
 
-    # ── Standalone TP audit and placement ────────────────────────────────────
-    audit_and_deploy_tp(
-        symbol, side, position_idx, active_tp_orders, total_active_qty,
-        unit_qty, active_units_count, entry_price, mark_price,
-        original_leverage, unrealized_pnl, pnl_pct, atr_15m, rsi_15m,
-        highs, lows, bid_ratio, order_size_usd, min_qty, qty_step, tick_size,
-    )
+    # ── Hourly TP recalibration ───────────────────────────────────────────────
+    # Fires only when BOTH conditions are met:
+    #   1. At least TP_RECALIBRATE_INTERVAL seconds have passed since last TP run
+    #   2. Position is at least TP_MIN_UNITS × margin size (i.e. ≥1 DCA has filled)
+    now_ts                = time.time()
+    elapsed_since_tp      = now_ts - pm_state.get("last_tp_run", 0)
+    position_notional_usd = total_active_qty * mark_price
+    min_notional_for_tp   = TP_MIN_UNITS * order_size_usd * original_leverage
+
+    tp_due        = elapsed_since_tp >= TP_RECALIBRATE_INTERVAL
+    tp_size_ok    = position_notional_usd >= min_notional_for_tp
+
+    if tp_due and tp_size_ok:
+        manage_tp_orders(
+            symbol, side, position_idx, active_tp_orders, total_active_qty,
+            unit_qty, active_units_count, entry_price, mark_price,
+            original_leverage, unrealized_pnl, pnl_pct, atr_15m, rsi_15m,
+            highs, lows, bid_ratio, order_size_usd, min_qty, qty_step, tick_size,
+        )
+        pm_state["last_tp_run"] = now_ts
+        save_pm_state(pm_state)
+    elif not tp_due:
+        remaining = int(TP_RECALIBRATE_INTERVAL - elapsed_since_tp)
+        print(f"\n⏸️  TP recalibration not due yet ({remaining}s remaining).")
+    elif not tp_size_ok:
+        print(f"\n⏸️  TP recalibration skipped — position ({position_notional_usd:.2f} USDT) "
+              f"below {TP_MIN_UNITS}× unit threshold ({min_notional_for_tp:.2f} USDT). "
+              f"Embedded TP on entry order is sufficient.")
 
 
 if __name__ == "__main__":

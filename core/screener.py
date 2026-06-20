@@ -1,16 +1,21 @@
 """
 screener.py — Reliable multi-gate screener for scalping
-Gate 1: Liquidity (volume, orderbook depth, spread)
-Gate 2: Volatility window (ATR%)
-Gate 3: Trend clarity (ADX on 15m + 1h) — relaxed thresholds
-Score:  Normalized composite (ADX, volume spike, BB squeeze, RSI neutrality, 5m momentum)
+
+Pre-filter: Ticker-based scoring (volume, 24h change, OI, spread) — zero extra API calls.
+            Eliminates dead, extended, and illiquid coins before any orderbook or kline call.
+Gate 1:     Liquidity (orderbook depth, spread confirmation)
+Gate 2:     Volatility window (ATR%)
+Gate 3:     Trend clarity (ADX on 15m + 1h)
+Score:      Normalized composite (ADX, volume spike, BB squeeze, RSI neutrality, 5m momentum)
+
 Outputs screener_output.json + appends to gate_skip_log.csv
 
 Run standalone:
-    python3 screener.py
+    python3 -m core.screener
 """
 
 import json
+import math
 import time
 import csv
 import os
@@ -20,15 +25,29 @@ from core import exchange, indicators, analysis
 from paths import SCREENER_OUTPUT, GATE_SKIP_LOG
 
 # ── CONFIG ────────────────────────────────────────────────────────────────────
-MIN_VOLUME_24H      = 30_000_000   # $30M
-MIN_ORDERBOOK_DEPTH = 50_000       # $50K each side
-MAX_SPREAD_PCT      = 0.05         # 0.05% of price
-MIN_ATR_PCT         = 0.3          # minimum ATR as % of price
-MAX_ATR_PCT         = 4.5          # raised from 3.0 — recovers high-momentum coins
-MIN_ADX_15M         = 18           # relaxed from 25 — fewer coins killed by lagging ADX
-MIN_ADX_1H          = 15           # relaxed from 20
-TOP_N               = 5
-SKIP_LOG            = GATE_SKIP_LOG
+
+# Pre-filter (ticker-based, free — uses get_all_tickers data only)
+MIN_VOLUME_24H          = 30_000_000   # $30M minimum 24h turnover
+MIN_OI_VALUE            = 5_000_000    # $5M minimum open interest value
+MAX_CHANGE_PCT          = 20.0         # Hard cut: ±20% 24h change (crash/pump)
+MIN_CHANGE_PCT          = 0.3          # Hard cut: under 0.3% = dead/ranging
+MIN_PRICE               = 0.000_01     # Hard cut: dust coins
+
+# Gate 1 (orderbook — called only for pre-filter survivors)
+MIN_ORDERBOOK_DEPTH     = 50_000       # $50K each side
+MAX_SPREAD_PCT          = 0.05         # 0.05% of price
+
+# Gate 2 (klines)
+MIN_ATR_PCT             = 0.3
+MAX_ATR_PCT             = 4.5
+
+# Gate 3 (trend)
+MIN_ADX_15M             = 18
+MIN_ADX_1H              = 15
+
+TOP_N                   = 5
+SKIP_LOG                = GATE_SKIP_LOG
+
 # ─────────────────────────────────────────────────────────────────────────────
 
 
@@ -42,9 +61,6 @@ def log_skip(symbol, gate, reason):
         if not file_exists:
             writer.writerow(["timestamp", "symbol", "gate_failed", "reason"])
         writer.writerow([datetime.now(timezone.utc).isoformat(), symbol, gate, reason])
-
-
-
 
 
 # ── BTC REGIME ────────────────────────────────────────────────────────────────
@@ -112,6 +128,113 @@ def get_btc_regime():
     }
 
 
+# ── PRE-FILTER: TICKER SCORING ────────────────────────────────────────────────
+
+def _log_norm(value, floor):
+    """
+    Log-normalise a value against a floor minimum.
+    Returns 0-1. Used for volume and OI so that BTC/ETH don't dominate linearly.
+    """
+    if not value or value <= floor:
+        return 0.0
+    return min(math.log(value / floor) / math.log(1000), 1.0)
+
+
+def _change_score(change_pct):
+    """
+    Bell-curve score for 24h absolute price change percentage.
+    Peak score (1.0) at 5–10% move.
+    Scores taper off below 3% (low momentum) and above 15% (overextended).
+    Hard cut at <0.3% or >20% is applied before this function is called.
+    """
+    abs_change = abs(change_pct)
+    if abs_change < 3.0:
+        # Low momentum zone: 0.3–3% → score 0.0–0.5
+        return (abs_change - 0.3) / 2.7 * 0.5
+    elif abs_change <= 10.0:
+        # Sweet spot: 3–10% → score 0.5–1.0
+        return 0.5 + (abs_change - 3.0) / 7.0 * 0.5
+    elif abs_change <= 15.0:
+        # Cooling off: 10–15% → score 1.0–0.5
+        return 1.0 - (abs_change - 10.0) / 5.0 * 0.5
+    else:
+        # Overextended: 15–20% → score 0.5–0.0
+        return 0.5 - (abs_change - 15.0) / 5.0 * 0.5
+
+
+def ticker_prefilter(tickers):
+    """
+    Scores all USDT linear tickers using only get_all_tickers data (zero extra API calls).
+
+    Hard cuts (coin eliminated entirely):
+      - Symbol does not end in USDT
+      - Price < MIN_PRICE (dust)
+      - 24h turnover < MIN_VOLUME_24H
+      - OI value < MIN_OI_VALUE
+      - |24h change| < MIN_CHANGE_PCT (dead/ranging)
+      - |24h change| > MAX_CHANGE_PCT (crash/pump)
+      - No valid bid1/ask1 prices
+
+    Scoring weights (sum = 1.0):
+      35% — 24h volume (log-normalised against $30M floor)
+      35% — 24h change % (bell curve, peak at 5-10%)
+      20% — open interest value (log-normalised against $5M floor)
+      10% — spread tightness from bid1/ask1 (tighter = higher score)
+
+    Returns sorted list of (ticker_dict, pre_score) tuples, best first.
+    """
+    scored = []
+
+    for t in tickers:
+        symbol = t.get("symbol", "")
+        if not symbol.endswith("USDT"):
+            continue
+
+        # ── Hard cuts ────────────────────────────────────────────────────────
+        try:
+            price      = float(t.get("lastPrice", 0) or 0)
+            turnover   = float(t.get("turnover24h", 0) or 0)
+            oi_value   = float(t.get("openInterestValue", 0) or 0)
+            change_pct = float(t.get("price24hPcnt", 0) or 0) * 100
+            bid1       = float(t.get("bid1Price", 0) or 0)
+            ask1       = float(t.get("ask1Price", 0) or 0)
+        except (ValueError, TypeError):
+            continue
+
+        if price < MIN_PRICE:
+            continue
+        if turnover < MIN_VOLUME_24H:
+            continue
+        if oi_value < MIN_OI_VALUE:
+            continue
+        if abs(change_pct) < MIN_CHANGE_PCT:
+            continue
+        if abs(change_pct) > MAX_CHANGE_PCT:
+            continue
+        if bid1 <= 0 or ask1 <= 0 or ask1 <= bid1:
+            continue
+
+        # ── Scoring ──────────────────────────────────────────────────────────
+        vol_score    = _log_norm(turnover, MIN_VOLUME_24H)
+        change_score = _change_score(change_pct)
+        oi_score     = _log_norm(oi_value, MIN_OI_VALUE)
+        spread_pct   = (ask1 - bid1) / ask1 * 100
+        # Spread: 0% → 1.0, MAX_SPREAD_PCT → 0.0, beyond cap → 0.0
+        spread_score = max(0.0, 1.0 - spread_pct / MAX_SPREAD_PCT)
+
+        pre_score = (
+            vol_score    * 0.35 +
+            change_score * 0.35 +
+            oi_score     * 0.20 +
+            spread_score * 0.10
+        )
+
+        scored.append((t, round(pre_score, 4)))
+
+    scored.sort(key=lambda x: x[1], reverse=True)
+    return scored
+
+
 # ── GATE 1: LIQUIDITY ─────────────────────────────────────────────────────────
 
 def gate1_liquidity(symbol, volume_24h):
@@ -129,8 +252,8 @@ def gate1_liquidity(symbol, volume_24h):
         if bid_depth < MIN_ORDERBOOK_DEPTH or ask_depth < MIN_ORDERBOOK_DEPTH:
             return False, f"thin book (bid ${bid_depth:.0f} ask ${ask_depth:.0f})"
 
-        best_bid = float(ob["b"][0][0])
-        best_ask = float(ob["a"][0][0])
+        best_bid   = float(ob["b"][0][0])
+        best_ask   = float(ob["a"][0][0])
         spread_pct = (best_ask - best_bid) / best_ask * 100
         if spread_pct > MAX_SPREAD_PCT:
             return False, f"wide spread {spread_pct:.3f}%"
@@ -174,19 +297,13 @@ def composite_score(adx_15, vol_spike, bb_intensity, rsi, adx_5m=None):
     Base weights (no 5m data): ADX 0.30 | Volume spike 0.25 | BB squeeze 0.25 | RSI neutrality 0.20
     With 5m ADX: weights scale down proportionally to make room for a 0.20 bonus, keeping total = 1.0.
     """
-    # ADX: normalize 18-60 → 0-1
     adx_norm    = min(max((adx_15 - 18) / 42, 0), 1) if adx_15 else 0
-    # Volume spike: normalize 1-5x → 0-1
     vol_norm    = min(max((vol_spike - 1) / 4, 0), 1) if vol_spike else 0
-    # BB squeeze intensity already 0-1
     bb_norm     = bb_intensity
-    # RSI neutrality: closer to 50 = more room to move = better
     rsi_norm    = max(0, 1 - abs(rsi - 50) / 50) if rsi else 0
-    # 5m momentum: ADX on 5m adds short-term conviction; normalize 15-50 → 0-1
     adx_5m_norm = min(max((adx_5m - 15) / 35, 0), 1) if adx_5m else 0
 
     if adx_5m_norm > 0:
-        # 5m data available: scale base weights to 0.80, add 5m at 0.20 → total = 1.0
         score = (
             adx_norm    * 0.24 +
             vol_norm    * 0.20 +
@@ -195,7 +312,6 @@ def composite_score(adx_15, vol_spike, bb_intensity, rsi, adx_5m=None):
             adx_5m_norm * 0.20
         )
     else:
-        # No 5m data: distribute full weight across base signals → total = 1.0
         score = (
             adx_norm * 0.35 +
             vol_norm * 0.25 +
@@ -227,6 +343,9 @@ def analyze_coin(symbol):
     if not ok:
         log_skip(symbol, "gate2", atr_result)
         return None, "gate2"
+
+    # Pace before firing three more kline calls inside build_snapshot
+    time.sleep(0.2)
 
     # ── Gate 2 passed — fetch remaining timeframes and run full snapshot ───
     try:
@@ -292,12 +411,28 @@ def run():
     print("🔍  Fetching tickers …")
     tickers = exchange.get_all_tickers()
 
-    candidates = [
-        t for t in tickers
-        if t["symbol"].endswith("USDT")
-        and float(t.get("turnover24h", 0)) >= MIN_VOLUME_24H
-    ]
-    print(f"    {len(tickers)} total → {len(candidates)} passed volume pre-filter")
+    # ── Ticker pre-filter + scoring (zero extra API calls) ────────────────
+    prescored = ticker_prefilter(tickers)
+    print(f"    {len(tickers)} total → {len(prescored)} passed pre-filter "
+          f"(volume, OI, change, spread, dust)\n")
+
+    if not prescored:
+        print("⛔  No coins survived pre-filter. Market conditions unusual.\n")
+        return []
+
+    # Show top pre-filter candidates for transparency
+    print(f"    Top pre-filter candidates:")
+    for t, ps in prescored[:10]:
+        sym        = t["symbol"]
+        chg        = float(t.get("price24hPcnt", 0) or 0) * 100
+        vol        = float(t.get("turnover24h", 0) or 0) / 1_000_000
+        oi         = float(t.get("openInterestValue", 0) or 0) / 1_000_000
+        bid1       = float(t.get("bid1Price", 0) or 0)
+        ask1       = float(t.get("ask1Price", 0) or 0)
+        spread_pct = (ask1 - bid1) / ask1 * 100 if ask1 > 0 else 0
+        print(f"      {sym:<14} pre={ps:.3f}  chg={chg:+.1f}%  "
+              f"vol=${vol:.0f}M  oi=${oi:.0f}M  spread={spread_pct:.3f}%")
+    print()
 
     results = []
     gate1_fail = gate2_fail = gate3_fail = gate_data_fail = 0
@@ -305,8 +440,8 @@ def run():
 
     print(f"    Running 3-gate filter + scoring …\n")
 
-    for t in candidates:
-        symbol = t["symbol"]
+    for t, pre_score in prescored:
+        symbol  = t["symbol"]
         vol_24h = float(t.get("turnover24h", 0))
         try:
             ok, reason = gate1_liquidity(symbol, vol_24h)
@@ -340,11 +475,11 @@ def run():
 
     passed = len(results)
     print(f"  Gate results:")
-    print(f"    Passed volume  : {len(candidates)}")
-    print(f"    Passed Gate 1  : {passed_gate1}")
-    print(f"    Passed Gate 2  : {passed_gate1 - gate2_fail - gate_data_fail}")
-    print(f"    Passed Gate 3  : {passed_gate1 - gate2_fail - gate_data_fail - gate3_fail}")
-    print(f"    Passed all gates: {passed}")
+    print(f"    Passed pre-filter  : {len(prescored)}")
+    print(f"    Passed Gate 1      : {passed_gate1}")
+    print(f"    Passed Gate 2      : {passed_gate1 - gate2_fail - gate_data_fail}")
+    print(f"    Passed Gate 3      : {passed_gate1 - gate2_fail - gate_data_fail - gate3_fail}")
+    print(f"    Passed all gates   : {passed}")
     print()
 
     output = {
@@ -380,4 +515,3 @@ def run():
 
 if __name__ == "__main__":
     run()
-

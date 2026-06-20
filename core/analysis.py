@@ -11,6 +11,7 @@ Usage:
     # snap["close"], snap["rsi_15m"], snap["atr_15m"], snap["candles_15m"], ...
 """
 
+import time
 from core import exchange, indicators
 
 
@@ -39,9 +40,13 @@ def build_snapshot(symbol):
     closes_15 = [c["close"] for c in c15]
     close     = closes_15[-1]
 
+    time.sleep(0.2)
+
     # ── 1h — trend confirmation ───────────────────────────────────────────────
     c1h       = exchange.get_klines(symbol, "60", limit=100)
     closes_1h = [c["close"] for c in c1h]
+
+    time.sleep(0.2)
 
     # ── 5m — short-term momentum (optional; degrade gracefully if unavailable) ─
     try:
