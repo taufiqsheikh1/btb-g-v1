@@ -142,15 +142,17 @@ def get_all_tickers(retries=3):
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def get_instrument_info(symbol):
-    """Returns min_qty, qty_step, and tick_size for a linear symbol."""
+    """Returns min_qty, qty_step, tick_size, and max_leverage for a linear symbol."""
     r = _session.get_instruments_info(category="linear", symbol=symbol)
     info = r["result"]["list"][0]
     lot = info["lotSizeFilter"]
     price_filter = info["priceFilter"]
+    leverage_filter = info.get("leverageFilter", {})
     return {
-        "min_qty":   float(lot["minOrderQty"]),
-        "qty_step":  float(lot["qtyStep"]),
-        "tick_size": float(price_filter["tickSize"]),
+        "min_qty":      float(lot["minOrderQty"]),
+        "qty_step":     float(lot["qtyStep"]),
+        "tick_size":    float(price_filter["tickSize"]),
+        "max_leverage": float(leverage_filter.get("maxLeverage", 100)),
     }
 
 

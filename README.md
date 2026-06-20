@@ -53,11 +53,11 @@ btb-g-v1/
 
 | Module | Responsibility |
 |---|---|
-| `core/exchange.py` | Single pybit session created at import time. Every Bybit API call — market data, order placement, cancellation, leverage — goes through here. No other module imports pybit. |
+| `core/exchange.py` | Single pybit session created at import time. Every Bybit API call — market data, order placement, cancellation, leverage — goes through here. Instrument info includes each symbol's max leverage. No other module imports pybit. |
 | `core/indicators.py` | Pure math functions. Takes numbers in, returns numbers out. No I/O, no exchange knowledge. |
 | `core/analysis.py` | Fetches 15m, 1h, and 5m candles for a symbol and computes the full indicator suite. Returns a flat snapshot dict used by both the screener and Gemini screen. |
 | `core/screener.py` | Scores all tickers using free data, then runs a 3-gate filter to find the best scalping candidates. |
-| `flow/gemini_screen.py` | Enriches screener output with live data, asks Gemini to select a coin and direction, then asks Gemini to calculate entry, TP, and leverage. Writes `gemini_decision.json`. |
+| `flow/gemini_screen.py` | Enriches screener output with live data, asks Gemini to select a coin and direction, resolves leverage and margin in pure Python, then asks Gemini to calculate entry and TP against those fixed values. Writes `gemini_decision.json`. |
 | `flow/order.py` | Reads `gemini_decision.json`, syncs leverage on the exchange, calculates quantity, places the entry limit order. Writes `last_order.json`. |
 | `flow/pm.py` | Manages the open position: DCA safety grid every 15 minutes, hourly TP recalibration, emergency market exit. |
 | `looper.py` | Wall-clock aligned autonomous loop that orchestrates the full pipeline. |
@@ -112,7 +112,7 @@ GEMINI_MODEL     = "gemini-2.0-flash-lite"
 
 TESTNET          = True     # True = paper trading, False = live
 
-LEVERAGE         = 25       # Fallback leverage (Gemini overrides this dynamically)
+LEVERAGE         = 25       # Unused fallback (leverage is now resolved in gemini_screen.py)
 ORDER_SIZE_PCT   = 0.25     # Margin per trade as % of wallet balance (e.g. 0.25 = 0.25%)
 
 TP_ORDER_TYPE    = "Limit"  # "Limit" or "Market" — applies to all TP orders
@@ -124,17 +124,25 @@ Switch to live trading: set `TESTNET = False`. All exchange connections update a
 
 ## Position Sizing
 
-Order size is calculated dynamically each cycle — no static USD amount in config.
+Order size and leverage are resolved dynamically each cycle in `gemini_screen.py`, in pure Python — Gemini never sets either value.
 
-`ORDER_SIZE_PCT` sets the margin per trade as a percentage of your live Unified Trading wallet balance. At the start of each SGSO cycle, `gemini_screen.py` fetches the current wallet balance, calculates `order_size_usd = balance × (ORDER_SIZE_PCT / 100)`, and writes it into `gemini_decision.json`. `order.py` reads this value to calculate quantity. `pm.py` reads it from `last_order.json` to size all DCA tiers consistently.
+`ORDER_SIZE_PCT` sets the starting margin per trade as a percentage of your live Unified Trading wallet balance: `order_size_usd = balance × (ORDER_SIZE_PCT / 100)`. This happens before Gemini's first call.
+
+Once Gemini picks a coin (Step 1), the bot fetches that symbol's max leverage from Bybit and resolves final leverage and margin before Gemini ever sees them:
+
+1. `needed_leverage = ceil(5.1 / order_size_usd)` — the leverage required to bring this margin's order value up to Bybit's $5.1 USDT minimum.
+2. **If `needed_leverage` fits under the symbol's max leverage** → leverage is set to `needed_leverage`. Margin stays exactly as configured.
+3. **If the symbol's max leverage isn't enough on its own** → leverage is capped at max leverage, and margin is raised instead: `order_size_usd = 5.1 / max_leverage`. A warning is printed showing the override and what percentage of wallet balance it now represents.
+
+This pre-determined `leverage` and `order_size_usd` are passed into Gemini's second call as fixed facts. Gemini calculates entry and TP, and from those derives a dynamic return-on-margin target based on setup quality — it does not choose or adjust leverage or margin.
+
+`order.py` reads the final `leverage` and `margin_size_usd` straight from `gemini_decision.json`. `pm.py` reads the same from `last_order.json` to size all DCA tiers consistently.
 
 Set `ORDER_SIZE_PCT` to **0.25 or less**.
 
 The No-SL DCA strategy needs free margin available to deploy rescue grids. An oversized initial entry leaves no room to average down.
 
-> Example: $100 wallet → `ORDER_SIZE_PCT = 0.25` → $0.25 margin per trade
-
-If the calculated margin × leverage falls below Bybit's $5 minimum, the bot scales quantity up automatically.
+> Example: $100 wallet → `ORDER_SIZE_PCT = 0.15` → $0.15 margin. If max leverage on the chosen pair is 50x, leverage resolves to 34x ($0.15 × 34 ≈ $5.1). If max leverage is only 10x, margin is instead raised to $0.51 ($0.51 × 10 = $5.1), with a warning logged.
 
 ---
 
@@ -245,13 +253,18 @@ Computes 15m ATR. Coins with ATR% outside 0.3–4.5% of price are eliminated bef
 
 Top 5 screener candidates are enriched with live orderbook depth, recent trade flow, funding rate, open interest, and 5m candle context. Gemini selects the single best coin and direction with a written thesis.
 
+### Leverage and margin resolution (pure Python, `gemini_screen.py`)
+
+Once the coin is chosen, the bot fetches its max leverage from Bybit and resolves the final `leverage` and `order_size_usd` so order value clears the $5.1 USDT minimum — see [Position Sizing](#position-sizing) for the exact logic. This happens entirely in Python, between Gemini's two calls.
+
 ### Step 2 — Execution parameters (`gemini_screen.py`)
 
-A fresh indicator snapshot is fetched for the chosen coin. Gemini calculates:
+A fresh indicator snapshot is fetched for the chosen coin. Gemini receives the predetermined leverage and margin as fixed inputs and calculates:
 - **Entry** — current close or a slightly improved structural level
-- **TP** — nearest credible resistance (LONG) or support (SHORT)
-- **Leverage** — `target_RoM / price_move_pct`, clamped 10x–100x, targeting 30–40% return on margin
+- **TP** — nearest credible resistance (LONG) or support (SHORT), which implies a resulting return on margin given the fixed leverage — Gemini judges setup quality from the indicators to decide how far out that TP should sit, rather than targeting a fixed RoM band
 - **Confidence** — 0–100; trades below 60 are skipped
+
+Leverage and margin are not Gemini's to set in this step — they're already fixed.
 
 ---
 
@@ -313,7 +326,7 @@ All files are in the `logs/` folder. Never edit manually.
 | File | Contents |
 |---|---|
 | `screener_output.json` | Top 5 candidates from the latest screener run with full indicator data |
-| `gemini_decision.json` | AI trade thesis, confidence score, entry, TP, and leverage |
+| `gemini_decision.json` | AI trade thesis, confidence score, entry, TP, resolved leverage/margin, and realized RoM |
 | `last_order.json` | Receipt of the most recent entry order including order ID and quantity |
 | `gate_skip_log.csv` | Every coin that failed a screener gate with the reason |
 | `pm_history.csv` | Audit trail of all PM actions: DCA deployments, TP placements, emergency exits |

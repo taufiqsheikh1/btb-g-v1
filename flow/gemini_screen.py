@@ -3,8 +3,11 @@ gemini_screen.py — AI trade selection and execution parameter generator.
 
 Step 1: Enrich top screener candidates with live orderbook/trade data,
         then ask Gemini to pick the best coin, direction, and thesis.
+Then (pure Python): resolve leverage and margin so order value clears
+        the exchange minimum, using the chosen symbol's max leverage.
 Step 2: Fetch a fresh indicator snapshot for the chosen coin, then ask
-        Gemini to calculate precise entry, TP, and leverage.
+        Gemini to calculate entry, TP, and a dynamic RoM target using
+        the fixed leverage/margin from the step above.
 
 Outputs gemini_decision.json.
 
@@ -13,6 +16,7 @@ Run standalone:
 """
 
 import json
+import math
 from datetime import datetime, timezone
 import config
 from core import exchange, analysis
@@ -21,6 +25,7 @@ from paths import SCREENER_OUTPUT, GEMINI_DECISION
 
 MIN_RR         = 1.8
 MIN_CONFIDENCE = 60
+MIN_ORDER_VALUE_USD = 5.1
 
 
 # ── ENRICH COIN ───────────────────────────────────────────────────────────────
@@ -75,7 +80,7 @@ def step1_choose_trade(coins, btc):
 
 STRATEGY CONTEXT:
 - Goal: Capture a fast, high-probability micro price move using high leverage on a small margin.
-- Target: 30–40% return on margin from a tight TP, placed at the nearest credible structural level.
+- TP is placed at the nearest credible structural level; the exact return-on-margin target is decided later based on setup quality.
 - No stop loss is used. The position manager handles exits externally.
 - Minimum acceptable Risk/Reward: {MIN_RR} (move to TP vs distance to nearest invalidation).
 
@@ -110,7 +115,7 @@ Reply ONLY valid JSON:
 
 # ── STEP 2: DEFINE SCALPING PARAMETERS ────────────────────────────────────────
 
-def step2_define_params(coin, btc, snap):
+def step2_define_params(coin, btc, snap, leverage, order_size_usd):
     symbol    = coin["symbol"]
     direction = coin["direction"]
     thesis    = coin.get("thesis", coin.get("why_chosen", "No thesis provided."))
@@ -123,7 +128,7 @@ def step2_define_params(coin, btc, snap):
 
     swing_high_ref = snap["swing_highs"][-1] if snap["swing_highs"] else "N/A"
 
-    prompt = f"""You are an elite high-frequency scalp execution engine. Define precise entry, TP, and leverage for a trade already selected and analysed.
+    prompt = f"""You are an elite high-frequency scalp execution engine. Define precise entry and TP for a trade already selected and analysed. Leverage and margin are fixed — you are not setting them.
 
 TRADE SELECTION THESIS:
 "{thesis}"
@@ -133,6 +138,11 @@ TRADE DIRECTION:
 - Direction: {direction}
 - Current market price: {close}
 - BTC regime: {btc['regime']}
+
+FIXED EXECUTION PARAMETERS (already determined — do not change):
+- Leverage: {leverage}x
+- Margin (order size): {order_size_usd} USDT
+- Position value: {round(leverage * order_size_usd, 2)} USDT
 
 FRESH MARKET DATA:
 - RSI 15m: {snap['rsi_15m']} | RSI 1h: {snap['rsi_1h']}
@@ -149,10 +159,11 @@ FRESH MARKET DATA:
 SCALPING MATH & GOALS:
 1. ENTRY: Current close or slightly better if candle structure supports it.
 2. TAKE PROFIT: Nearest credible structural resistance (LONG) or support (SHORT) from candle data or swing levels — consistent with thesis.
-3. RETURN ON MARGIN GOAL: Target 30–40% gain on margin:
+3. RETURN ON MARGIN TARGET: Given the fixed leverage above, judge from the indicators and candle structure how strong this setup is, and pick a realistic RoM target for the TP you choose:
    - Price Move % = abs(TP - Entry) / Entry
-   - Leverage = Target RoM (0.30–0.40) / Price Move %
-   - Clamp leverage between 10x and 100x. Ensure order value ≥ 5.5 USDT.
+   - Resulting RoM = Price Move % × {leverage}
+   - Stronger, cleaner setups can justify a higher RoM target; choppier or less convicted setups should use a smaller, nearer TP.
+   - The TP must come from real structure (swing level, candle high/low) — do not pick a TP just to hit a round RoM number.
 4. MINIMUM RR: TP distance / nearest invalidation distance ≥ {MIN_RR}. Reflect weak RR in lower confidence.
 5. CONFIDENCE: Score 0–100 based on indicator alignment, candle momentum, VWAP/BB position, swing level clarity. Below 60 = weak setup.
 
@@ -167,13 +178,46 @@ Reply ONLY valid JSON:
   "tp": 0.0,
   "sl": 0.0,
   "target_move_pct": 0.0,
-  "calculated_leverage": 0,
+  "target_rom_pct": 0.0,
   "confidence": 0,
   "entry_logic": "Specific entry rationale referencing thesis and indicator data",
   "tp_logic": "Specific TP rationale referencing structural level from thesis"
 }}"""
 
     return ask_gemini_structured(prompt, temperature=0.1)
+
+
+# ── RESOLVE LEVERAGE + MARGIN (pure Python, runs between Step 1 and Step 2) ────
+
+def resolve_leverage_and_margin(symbol, order_size_usd, wallet_balance):
+    """
+    Given the configured margin (order_size_usd) and the symbol's max leverage,
+    determine the leverage to use so that order value (margin x leverage) hits
+    at least MIN_ORDER_VALUE_USD.
+
+    Prefers raising leverage. Only raises margin if max leverage isn't enough.
+    Returns (leverage, order_size_usd, was_overridden).
+    """
+    info          = exchange.get_instrument_info(symbol)
+    max_leverage  = info["max_leverage"]
+
+    needed_leverage = math.ceil(MIN_ORDER_VALUE_USD / order_size_usd)
+
+    if needed_leverage <= max_leverage:
+        leverage = needed_leverage
+        was_overridden = False
+    else:
+        # Max leverage isn't enough on its own — raise margin to compensate.
+        leverage = int(max_leverage)
+        new_order_size_usd = round(MIN_ORDER_VALUE_USD / leverage, 4)
+        pct_of_balance = round((new_order_size_usd / wallet_balance) * 100, 4) if wallet_balance > 0 else 0
+        print(f"    ⚠️  Max leverage {leverage}x insufficient at configured margin "
+              f"${order_size_usd}. Raising margin to ${new_order_size_usd} "
+              f"({pct_of_balance}% of balance) to meet ${MIN_ORDER_VALUE_USD} minimum order value.")
+        order_size_usd = new_order_size_usd
+        was_overridden = True
+
+    return leverage, order_size_usd, was_overridden
 
 
 # ── RUN ───────────────────────────────────────────────────────────────────────
@@ -237,6 +281,15 @@ def run():
     print(f"    Why chosen : {trade_choice.get('why_chosen')}")
     print(f"    Thesis     : {thesis}")
 
+    # ── Resolve leverage + margin (pure Python, now that symbol is known) ─────
+    print(f"\n🧮  Resolving leverage and margin for {symbol} …")
+    leverage, order_size_usd, was_overridden = resolve_leverage_and_margin(
+        symbol, order_size_usd, wallet_balance
+    )
+    print(f"    ✅  Leverage: {leverage}x | Margin: ${order_size_usd} USDT "
+          f"| Order value: ${round(leverage * order_size_usd, 2)} USDT"
+          + (" (overridden)" if was_overridden else ""))
+
     # ── Fetch fresh snapshot for chosen symbol ─────────────────────────────────
     print(f"\n⚙️   Fetching deep indicators for {symbol} …")
     try:
@@ -246,19 +299,17 @@ def run():
         return None
     close = snap["close"]
 
-    # ── Step 2: Entry / TP / Leverage / Confidence ────────────────────────────
+    # ── Step 2: Entry / TP / Confidence (leverage + margin are fixed) ─────────
     print(f"\n🤖  Step 2: Calculating execution parameters …")
     params     = None
     entry      = close
     tp         = None
-    leverage   = 30
     confidence = 0
 
     try:
-        params     = step2_define_params(trade_choice, btc, snap)
+        params     = step2_define_params(trade_choice, btc, snap, leverage, order_size_usd)
         entry      = float(params.get("entry", close))
         tp         = float(params.get("tp", 0))
-        leverage   = int(params.get("calculated_leverage", 30))
         confidence = int(params.get("confidence", 0))
     except Exception as e:
         print(f"    ⚠️  Gemini step 2 error: {e}. Using ATR fallback.")
@@ -275,15 +326,12 @@ def run():
         entry      = close
         atr        = snap["atr_15m"] or (close * 0.005)
         move_pct   = 0.008
-        leverage   = max(10, min(100, round(0.35 / move_pct)))
         tp         = round(entry * (1 + move_pct if direction == "LONG" else 1 - move_pct), 8)
         confidence = 40
         params     = {
             "entry_logic": "Algorithmic fallback — Gemini TP was invalid.",
             "tp_logic":    f"ATR fallback: {move_pct*100}% micro move at {leverage}x.",
         }
-
-    leverage = max(10, min(100, leverage))
 
     # ── Confidence threshold ───────────────────────────────────────────────────
     if confidence < MIN_CONFIDENCE:
@@ -300,6 +348,9 @@ def run():
         return None
 
     # ── Build and save decision ────────────────────────────────────────────────
+    realized_move_pct = abs(tp - entry) / entry if entry else 0.0
+    realized_rom_pct  = round(realized_move_pct * leverage * 100, 2)
+
     decision = {
         "timestamp":         datetime.now(timezone.utc).isoformat(),
         "symbol":            symbol,
@@ -310,7 +361,8 @@ def run():
         "leverage":          leverage,
         "confidence":        confidence,
         "margin_size_usd":   order_size_usd,
-        "target_return_pct": "30% - 40%",
+        "margin_overridden": was_overridden,
+        "target_return_pct": f"{realized_rom_pct}%",
         "why_chosen":        trade_choice.get("why_chosen"),
         "thesis":            thesis,
         "entry_logic":       params.get("entry_logic", "") if params else "",
@@ -329,9 +381,9 @@ def run():
     print(f"  Entry Price      : {decision['entry']}")
     print(f"  Take Profit (TP) : {decision['tp']}")
     print(f"  Stop Loss (SL)   : NONE (Managed externally)")
-    print(f"  Dynamic Leverage : {decision['leverage']}x")
+    print(f"  Leverage         : {decision['leverage']}x" + (" (margin overridden)" if was_overridden else ""))
     print(f"  Confidence       : {decision['confidence']}/100")
-    print(f"  Target return    : {decision['target_return_pct']} on Margin")
+    print(f"  Realized RoM     : {decision['target_return_pct']} on Margin")
     print(f"{'═'*50}")
     print(f"\n✅  Saved to gemini_decision.json\n")
     return decision
