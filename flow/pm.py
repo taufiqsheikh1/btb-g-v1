@@ -413,26 +413,16 @@ def manage_tp_orders(symbol, side, position_idx, active_tp_orders, total_active_
             print(f"   ⚠️ Failed to cancel TP order {o.get('orderId')}: {ex}")
 
     # Build new TP grid from Gemini's targets
-    qty_step_int_factor    = round(1 / qty_step)
-    total_active_units_int = round(total_active_qty * qty_step_int_factor)
-    unit_qty_int           = round(unit_qty * qty_step_int_factor)
-    allocated_units_int    = 0
-    profit_spacing         = (atr_15m * 0.6) if atr_15m else (entry_price * 0.003)
+    # Resolve price first, then derive qty from margin so each layer reflects
+    # actual position size at that price (order_size_usd * leverage / tp_price).
+    position_size_usd = order_size_usd * original_leverage
+    qty_decimals      = len(str(qty_step).split(".")[-1])
+    profit_spacing    = (atr_15m * 0.6) if atr_15m else (entry_price * 0.003)
+    allocated_qty     = 0.0
 
     tp_grid = []
     for layer_idx in range(active_units_count):
-        if layer_idx == active_units_count - 1:
-            layer_units_int = total_active_units_int - allocated_units_int
-        else:
-            layer_units_int = unit_qty_int
-
-        layer_qty = round(layer_units_int / qty_step_int_factor,
-                          len(str(qty_step).split(".")[-1]))
-
-        if layer_qty < min_qty:
-            print(f"   ⚠️ Layer {layer_idx + 1}: computed qty {layer_qty} < min_qty {min_qty}. Skipping.")
-            continue
-
+        # ── 1. Resolve price ────────────────────────────────────────────────
         p_price = 0.0
         if layer_idx < len(raw_targets):
             candidate = exchange._round_price(float(raw_targets[layer_idx]), tick_size)
@@ -458,8 +448,18 @@ def manage_tp_orders(symbol, side, position_idx, active_tp_orders, total_active_
                         mark_price - (atr_15m * 0.3 if atr_15m else mark_price * 0.001) * (layer_idx + 1), tick_size
                     )
 
+        # ── 2. Derive qty from margin size at this price ────────────────────
+        if layer_idx == active_units_count - 1:
+            # Last layer: cover whatever remains to close the full position
+            layer_qty = round(total_active_qty - allocated_qty, qty_decimals)
+        else:
+            layer_qty = exchange._round_qty(position_size_usd / p_price, qty_step)
+
+        if layer_qty < min_qty:
+            layer_qty = min_qty
+
         tp_grid.append({"qty": layer_qty, "tp_price": p_price})
-        allocated_units_int += layer_units_int
+        allocated_qty = round(allocated_qty + layer_qty, qty_decimals)
 
     # Staircase de-duplication
     seen_prices = {}
