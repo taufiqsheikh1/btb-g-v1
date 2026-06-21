@@ -15,10 +15,13 @@ import time
 from core import exchange, indicators
 
 
-def build_snapshot(symbol):
+def build_snapshot(symbol, c15=None):
     """
     Fetches 15m, 1h candles (and 5m if available) for `symbol` and returns
     a unified indicator dict.
+
+    c15: optional pre-fetched 15m candle list. If provided, skips the 15m
+         API call (saves one request and avoids redundant fetches in the screener).
 
     Raises RuntimeError (from exchange.get_klines) if API calls fail after retries.
     Returns None for any indicator that can't be computed from available data.
@@ -36,11 +39,11 @@ def build_snapshot(symbol):
         candles_15m   ← raw candle list, used by gemini_screen for prompt context
     """
     # ── 15m — primary timeframe ───────────────────────────────────────────────
-    c15       = exchange.get_klines(symbol, "15", limit=120)
+    if c15 is None:
+        c15 = exchange.get_klines(symbol, "15", limit=120)
+        time.sleep(0.2)
     closes_15 = [c["close"] for c in c15]
     close     = closes_15[-1]
-
-    time.sleep(0.2)
 
     # ── 1h — trend confirmation ───────────────────────────────────────────────
     c1h       = exchange.get_klines(symbol, "60", limit=100)

@@ -346,7 +346,9 @@ def execute_replace_grid(symbol, side, position_idx, open_dca_orders, dca_tiers,
         if dca_qty < min_qty:
             dca_qty = min_qty
         if dca_qty * dca_price < 5.0:
-            dca_qty = exchange._round_qty(5.1 / dca_price, qty_step)
+            # _round_qty floors, so use ceil to guarantee we clear the $5 minimum
+            steps = math.ceil((5.1 / dca_price) / qty_step)
+            dca_qty = round(steps * qty_step, len(str(qty_step).split(".")[-1]))
             if dca_qty < min_qty:
                 dca_qty = min_qty
 

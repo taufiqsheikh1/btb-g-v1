@@ -231,9 +231,9 @@ Fetches the live orderbook top 20 levels. Checks combined bid and ask depth ≥ 
 
 Computes 15m ATR. Coins with ATR% outside 0.3–4.5% of price are eliminated before fetching additional timeframes.
 
-### Stage 3 — Gate 3: Trend + Full Scoring (three kline calls per coin)
+### Stage 3 — Gate 3: Trend + Full Scoring (two kline calls per coin)
 
-`build_snapshot` fetches 15m, 1h, and 5m candles with 200ms pacing between each call to avoid rate limiting. Gate 3 checks ADX ≥ 18 on 15m and ≥ 15 on 1h. Passing coins receive a composite score and the top 5 are saved.
+`build_snapshot` reuses the 15m candles already fetched in Gate 2, then fetches 1h and 5m candles with 200ms pacing between each call to avoid rate limiting. Gate 3 checks ADX ≥ 18 on 15m and ≥ 15 on 1h. Passing coins receive a composite score and the top 5 are saved.
 
 **Composite score weights:**
 

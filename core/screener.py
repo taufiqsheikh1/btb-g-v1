@@ -325,6 +325,7 @@ def composite_score(adx_15, vol_spike, bb_intensity, rsi, adx_5m=None):
 
 def analyze_coin(symbol):
     # ── Fetch 15m first — needed for gate 2 (ATR) ─────────────────────────
+    time.sleep(0.2)   # pace after gate1 orderbook call
     try:
         c15 = exchange.get_klines(symbol, "15", limit=120)
     except Exception as e:
@@ -344,12 +345,13 @@ def analyze_coin(symbol):
         log_skip(symbol, "gate2", atr_result)
         return None, "gate2"
 
-    # Pace before firing three more kline calls inside build_snapshot
-    time.sleep(0.2)
+    # Pace before firing two more kline calls inside build_snapshot (15m already fetched)
+    time.sleep(0.3)
 
     # ── Gate 2 passed — fetch remaining timeframes and run full snapshot ───
+    # Pass c15 so build_snapshot doesn't re-fetch the 15m candles we already have
     try:
-        snap = analysis.build_snapshot(symbol)
+        snap = analysis.build_snapshot(symbol, c15=c15)
     except Exception as e:
         print(f"    ⚠️  {symbol} snapshot failed: {e}")
         return None, "api_error"
@@ -448,7 +450,7 @@ def run():
             if not ok:
                 gate1_fail += 1
                 log_skip(symbol, "gate1", reason)
-                time.sleep(0.05)
+                time.sleep(0.15)
                 continue
 
             passed_gate1 += 1
@@ -461,11 +463,11 @@ def run():
                 else:
                     gate_data_fail += 1
                     log_skip(symbol, "data", fail_reason)
-                time.sleep(0.05)
+                time.sleep(0.15)
                 continue
 
             results.append(coin)
-            time.sleep(0.05)
+            time.sleep(0.15)
         except Exception as e:
             print(f"    ❌  {symbol} unexpected error: {e}")
             continue
