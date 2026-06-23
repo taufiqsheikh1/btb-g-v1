@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 import config
 from core import exchange, indicators
 from core.gemini import ask_gemini_structured
+from core.screener import get_btc_regime
 from paths import LAST_ORDER, GEMINI_DECISION, PM_HISTORY, PM_STATE
 
 # ── CONFIGURATION & LIMITS ────────────────────────────────────────────────────
@@ -111,7 +112,7 @@ def save_pm_state(state):
 def consult_gemini_grid(symbol, side, total_active_qty, unit_qty, active_units_count,
                         entry_price, mark_price, original_leverage, unrealized_pnl, pnl_pct,
                         open_dca_orders, atr_15m, rsi_15m, highs, lows, bid_ratio,
-                        balance_info, order_size_usd):
+                        balance_info, order_size_usd, btc):
     """Tactical consultation with Gemini Autonomous Grid Engine."""
     prompt = f"""You are a hyper-focused high-frequency scalping risk manager responsible for grid calibration on an active leveraged position.
 
@@ -133,6 +134,11 @@ ACTIVE POSITION STATE:
 - Leverage: {original_leverage}x
 - Unrealized PnL: {unrealized_pnl} USDT ({pnl_pct:.2f}% on margin)
 - Existing open DCA safety orders: {len(open_dca_orders)} tiers
+
+BTC MACRO REGIME:
+- Regime: {btc['regime']} | Price: ${btc['btc_price']} | RSI 1h: {btc['rsi_1h']} | ADX 1h: {btc['adx_1h']}
+- EMA20/50 1h: {btc['ema20_1h']}/{btc['ema50_1h']} | 4h: {btc['ema20_4h']}/{btc['ema50_4h']}
+- Use this to weight CRITICAL_EXIT more heavily if the regime opposes the trade direction (e.g. BEARISH regime on a LONG).
 
 MARKET CONTEXT:
 - 15m ATR: {atr_15m} ({(atr_15m/mark_price)*100:.3f}% of price) — your volatility ruler
@@ -198,7 +204,7 @@ def consult_gemini_tp_recalibrate(symbol, side, total_active_qty, unit_qty,
                                    active_units_count, entry_price, mark_price,
                                    original_leverage, unrealized_pnl, pnl_pct,
                                    existing_tp_orders, atr_15m, rsi_15m,
-                                   highs, lows, bid_ratio, order_size_usd):
+                                   highs, lows, bid_ratio, order_size_usd, btc):
     """
     Hourly TP recalibration consultation. Sends full position state, existing TP
     orders, and live market data to Gemini and asks whether TPs should stay as-is
@@ -231,6 +237,11 @@ WALLET:
 
 EXISTING TP ORDERS (currently live on exchange):
 {json.dumps(existing_tp_summary, indent=2) if existing_tp_summary else "None"}
+
+BTC MACRO REGIME:
+- Regime: {btc['regime']} | Price: ${btc['btc_price']} | RSI 1h: {btc['rsi_1h']} | ADX 1h: {btc['adx_1h']}
+- EMA20/50 1h: {btc['ema20_1h']}/{btc['ema50_1h']} | 4h: {btc['ema20_4h']}/{btc['ema50_4h']}
+- If the regime opposes the trade direction, prefer tighter (nearer) TP targets to lock gains faster rather than reaching for distant levels.
 
 MARKET CONTEXT:
 - 15m ATR: {atr_15m} ({(atr_15m / mark_price) * 100:.3f}% of price) — volatility ruler
@@ -374,7 +385,7 @@ def execute_replace_grid(symbol, side, position_idx, open_dca_orders, dca_tiers,
 def manage_tp_orders(symbol, side, position_idx, active_tp_orders, total_active_qty,
                      unit_qty, active_units_count, entry_price, mark_price,
                      original_leverage, unrealized_pnl, pnl_pct, atr_15m, rsi_15m,
-                     highs, lows, bid_ratio, order_size_usd, min_qty, qty_step, tick_size):
+                     highs, lows, bid_ratio, order_size_usd, min_qty, qty_step, tick_size, btc):
     """
     Hourly TP recalibration. Sends full position state, existing TP orders, and live
     market data to Gemini. Cancels and redeploys TPs if Gemini says REPLACE,
@@ -393,7 +404,7 @@ def manage_tp_orders(symbol, side, position_idx, active_tp_orders, total_active_
     decision    = consult_gemini_tp_recalibrate(
         symbol, side, total_active_qty, unit_qty, active_units_count,
         entry_price, mark_price, original_leverage, unrealized_pnl, pnl_pct,
-        directional_tp_orders, atr_15m, rsi_15m, highs, lows, bid_ratio, order_size_usd,
+        directional_tp_orders, atr_15m, rsi_15m, highs, lows, bid_ratio, order_size_usd, btc,
     )
     action      = decision.get("action", "HOLD")
     raw_targets = decision.get("tp_targets", [])
@@ -613,12 +624,22 @@ def execute_strategy():
     print(f"   Unit sizing: ${order_size_usd} margin × {original_leverage}x = "
           f"${base_position_size_usd:.2f} → unit_qty={unit_qty} | Active layers: {active_units_count}")
 
+    # ── BTC macro regime ────────────────────────────────────────────
+    print("📡 Fetching BTC macro regime...")
+    try:
+        btc = get_btc_regime()
+        print(f"   BTC regime: {btc['regime']} | ${btc['btc_price']:,.2f} | RSI 1h: {btc['rsi_1h']} | ADX 1h: {btc['adx_1h']}")
+    except Exception as e:
+        print(f"⚠️  BTC regime fetch failed ({e}). Using neutral fallback.")
+        btc = {"regime": "UNKNOWN", "btc_price": 0, "rsi_1h": None, "adx_1h": "N/A",
+               "ema20_1h": "N/A", "ema50_1h": "N/A", "ema20_4h": "N/A", "ema50_4h": "N/A"}
+
     # ── Consult Gemini grid engine ────────────────────────────────────────────
     decision = consult_gemini_grid(
         symbol, side, total_active_qty, unit_qty, active_units_count,
         entry_price, mark_price, original_leverage, unrealized_pnl, pnl_pct,
         open_dca_orders, atr_15m, rsi_15m, highs, lows, bid_ratio,
-        balance_info, order_size_usd,
+        balance_info, order_size_usd, btc,
     )
     action    = decision.get("action", "HOLD")
     dca_tiers = decision.get("dca_tiers", [])
@@ -657,7 +678,7 @@ def execute_strategy():
             symbol, side, position_idx, active_tp_orders, total_active_qty,
             unit_qty, active_units_count, entry_price, mark_price,
             original_leverage, unrealized_pnl, pnl_pct, atr_15m, rsi_15m,
-            highs, lows, bid_ratio, order_size_usd, min_qty, qty_step, tick_size,
+            highs, lows, bid_ratio, order_size_usd, min_qty, qty_step, tick_size, btc,
         )
         pm_state["last_tp_run"] = now_ts
         save_pm_state(pm_state)

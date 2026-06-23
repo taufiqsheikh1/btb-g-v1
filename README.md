@@ -28,6 +28,15 @@ btb-g-v1/
 │   ├── pm.py                ← Position Manager: DCA grid + hourly TP recalibration
 │   └── pnl.py               ← Fetch and display closed PnL history
 │
+├── dash/                    ← Web performance dashboard (Flask + Chart.js)
+│   ├── app.py               ← Flask server: API routes + stats computation
+│   ├── db.py                ← SQLite helpers: schema, insert, fetch, summary
+│   ├── pnl.py               ← CLI: manual incremental PnL update
+│   └── static/
+│       ├── index.html       ← Single-page dashboard UI
+│       ├── main.js          ← Chart rendering, data binding, UI interactions
+│       └── style.css        ← Styles (Inter + JetBrains Mono)
+│
 ├── logs/                    ← All generated artifacts (auto-created)
 │   ├── screener_output.json
 │   ├── gemini_decision.json
@@ -44,6 +53,8 @@ btb-g-v1/
 ├── main.py                  ← Interactive CLI dashboard
 └── README.md
 ```
+
+See [`dash/README.md`](dash/README.md) for full dashboard documentation.
 
 ---
 
@@ -332,6 +343,34 @@ All files are in the `logs/` folder. Never edit manually.
 | `pm_history.csv` | Audit trail of all PM actions: DCA deployments, TP placements, emergency exits |
 | `pm_state.json` | Persisted PM state — stores `last_tp_run` timestamp for hourly TP cadence |
 | `pnl_history.json` | Last 50 closed trades with timestamps, entry prices, and realized PnL |
+
+---
+
+## Dashboard
+
+A Flask-based performance dashboard is included in `dash/`. It reads closed-trade history from a local SQLite database (`logs/pnl.db`), fetches your live wallet balance from Bybit, and renders an interactive UI with an equity curve, compounding projection, trade stats, and Long/Short breakdown.
+
+### Install dashboard dependency
+
+```bash
+pip install flask
+```
+
+### Run
+
+Always launch from the **project root**:
+
+```bash
+python3 dash/app.py
+```
+
+Open `http://localhost:5000` in your browser.
+
+The dashboard is **read-only** — it never touches bot state, orders, or positions. Use the **↻** button in the header to pull new trades from Bybit and refresh stats in one click. A date picker on the PnL hero narrows all stats to a chosen window without losing the full equity curve.
+
+> On a remote VPS, use SSH port-forwarding (`ssh -L 5000:localhost:5000 user@host`) rather than exposing the port publicly — there is no authentication layer.
+
+See [`dash/README.md`](dash/README.md) for architecture details, the database schema, and seeding instructions.
 
 ---
 

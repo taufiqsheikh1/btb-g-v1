@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BTB-G · Performance</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+
+  <header>
+    <span class="wordmark">BTB<span class="accent">·</span>G</span>
+    <div class="header-right">
+      <button class="refresh-btn" id="refresh-btn" onclick="doRefresh()">↻</button>
+      <span class="last-updated" id="last-updated">—</span>
+    </div>
+  </header>
+
+  <main>
+
+    <!-- 1. Hero: Balance (+ 24h) | PnL (+ since start) -->
+    <section class="hero">
+      <div class="hero-block">
+        <span class="hero-label">Balance</span>
+        <div class="hero-number-row">
+          <span class="hero-value" id="wallet-balance">—</span>
+          <span class="hero-unit">USDT</span>
+        </div>
+        <span class="hero-sub" id="growth-24h-hero">—</span>
+      </div>
+      <div class="hero-divider"></div>
+      <div class="hero-block">
+        <div class="hero-label-row">
+          <span class="hero-label">PnL since
+            <span id="history-from" class="hero-label-date">—</span>
+          </span>
+          <!-- History start date editor -->
+          <div class="inline-editor" id="date-editor">
+            <button class="micro-btn" id="date-edit-btn" onclick="openDateEditor()">✎</button>
+            <div class="micro-input-wrap" id="date-input-wrap" style="display:none">
+              <input class="micro-input date-input" id="date-input" type="date" />
+              <button class="micro-confirm-btn" onclick="applyDate()">✓</button>
+              <button class="micro-cancel-btn" onclick="closeDateEditor()">✕</button>
+            </div>
+          </div>
+        </div>
+        <div class="hero-number-row">
+          <span class="hero-value" id="total-pnl">—</span>
+          <span class="hero-unit">USDT</span>
+        </div>
+        <span class="hero-sub" id="growth-start-hero">—</span>
+      </div>
+    </section>
+
+    <!-- 2. Chart section: toggle + chart -->
+    <section class="chart-section">
+
+      <!-- Toggle switch -->
+      <div class="chart-top-bar">
+        <div class="chart-toggle">
+          <button class="toggle-btn active" id="btn-history"
+                  onclick="switchChart('history')">History</button>
+          <button class="toggle-btn" id="btn-projection"
+                  onclick="switchChart('projection')">Projection</button>
+        </div>
+
+        <!-- Projection-only controls (hidden when in history mode) -->
+        <div class="proj-controls" id="proj-controls">
+          <div class="inline-editor" id="target-editor">
+            <span class="micro-label" id="target-display">Target $—</span>
+            <button class="micro-btn" id="target-edit-btn"
+                    onclick="openTargetEditor()">✎</button>
+            <div class="micro-input-wrap" id="target-input-wrap" style="display:none">
+              <span class="micro-prefix">$</span>
+              <input class="micro-input" id="target-input"
+                     type="number" min="0" step="1" placeholder="500" />
+              <button class="micro-confirm-btn" onclick="applyTarget()">✓</button>
+              <button class="micro-cancel-btn" onclick="closeTargetEditor()">✕</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Projection header (days countdown + avg daily) — hidden in history mode -->
+      <div class="proj-header" id="proj-header">
+        <div class="proj-countdown">
+          <span class="proj-days" id="days-to-target">—</span>
+          <span class="proj-days-label">days</span>
+          <span class="proj-date" id="target-date">—</span>
+        </div>
+        <div class="daily-badge">
+          <span class="daily-badge-label">avg / day</span>
+          <span class="daily-badge-value positive" id="avg-daily-gain">—</span>
+          <span class="daily-badge-unit">%</span>
+        </div>
+      </div>
+
+      <!-- Legend (projection mode only) -->
+      <div class="proj-legend" id="proj-legend">
+        <span class="legend-dot actual"></span><span class="legend-text">Actual</span>
+        <span class="legend-dot projected"></span><span class="legend-text">Projected</span>
+        <span class="legend-dot target-dot"></span><span class="legend-text">Target</span>
+      </div>
+
+      <div class="chart-wrap">
+        <canvas id="main-chart"></canvas>
+      </div>
+      <div class="chart-hint">Pinch · Scroll · Drag</div>
+    </section>
+
+    <!-- 3. Trade Stats -->
+    <section class="dna-section">
+      <span class="section-label">Trade Stats</span>
+      <div class="dna-grid">
+        <div class="dna-block">
+          <span class="dna-label">Win Rate</span>
+          <span class="dna-value" id="win-rate">—</span>
+          <span class="dna-unit">%</span>
+        </div>
+        <div class="dna-block">
+          <span class="dna-label">Prof. Factor</span>
+          <span class="dna-value" id="profit-factor">—</span>
+        </div>
+        <div class="dna-block">
+          <span class="dna-label">Streak</span>
+          <span class="dna-value" id="streak">—</span>
+          <span class="dna-unit" id="streak-label"></span>
+        </div>
+        <div class="dna-block">
+          <span class="dna-label">Trades</span>
+          <span class="dna-value" id="total-trades">—</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. Avg Trade -->
+    <section class="avgwl-section">
+      <span class="section-label">Avg Trade</span>
+      <div class="avgwl-row">
+        <div class="avgwl-block">
+          <span class="avgwl-tag win-tag">WIN</span>
+          <span class="avgwl-val positive" id="avg-win">—</span>
+          <span class="avgwl-unit">USDT</span>
+        </div>
+        <div class="avgwl-ratio-bar">
+          <div class="ratio-fill-win"  id="ratio-win"></div>
+          <div class="ratio-fill-loss" id="ratio-loss"></div>
+        </div>
+        <div class="avgwl-block right">
+          <span class="avgwl-tag loss-tag">LOSS</span>
+          <span class="avgwl-val negative" id="avg-loss">—</span>
+          <span class="avgwl-unit">USDT</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5. Direction -->
+    <section class="dir-section">
+      <span class="section-label">Direction</span>
+      <div class="dir-bars">
+        <div class="dir-row">
+          <span class="dir-label">Long</span>
+          <div class="dir-track"><div class="dir-fill long" id="long-bar"></div></div>
+          <span class="dir-val" id="long-pnl">—</span>
+        </div>
+        <div class="dir-row">
+          <span class="dir-label">Short</span>
+          <div class="dir-track"><div class="dir-fill short" id="short-bar"></div></div>
+          <span class="dir-val" id="short-pnl">—</span>
+        </div>
+      </div>
+      <div class="dir-counts">
+        <span id="long-count">—</span> long &nbsp;·&nbsp;
+        <span id="short-count">—</span> short
+      </div>
+    </section>
+
+    <div class="refresh-status" id="refresh-status"></div>
+
+  </main>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-date-fns@3/dist/chartjs-adapter-date-fns.bundle.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/hammer.js/2.0.8/hammer.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/chartjs-plugin-zoom/2.0.1/chartjs-plugin-zoom.min.js"></script>
+  <script src="main.js"></script>
+</body>
+</html>

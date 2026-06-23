@@ -70,11 +70,16 @@ def enrich_coin(coin):
 
 # ── STEP 1: CHOOSE COIN ───────────────────────────────────────────────────────
 
-def step1_choose_trade(coins, btc):
+def step1_choose_trade(coins, btc, allowed_direction):
     coins_json = json.dumps([
         {k: v for k, v in c.items() if k != "candles_5m_last6"}
         for c in coins
     ], indent=2)
+
+    if allowed_direction == "BOTH":
+        direction_rule = "You may select either LONG or SHORT based on setup quality."
+    else:
+        direction_rule = f"HARD RULE: You MUST select {allowed_direction} only. Do NOT select the opposite direction under any circumstances — the macro regime forbids it."
 
     prompt = f"""You are an elite high-frequency scalper selecting the single best micro-scalp trade available right now.
 
@@ -84,6 +89,9 @@ STRATEGY CONTEXT:
 - No stop loss is used. The position manager handles exits externally.
 - Minimum acceptable Risk/Reward: {MIN_RR} (move to TP vs distance to nearest invalidation).
 
+DIRECTION CONSTRAINT:
+{direction_rule}
+
 MARKET CONTEXT:
 - BTC regime: {btc['regime']} | Price: ${btc['btc_price']} | RSI 1h: {btc['rsi_1h']} | ADX 1h: {btc['adx_1h']}
 
@@ -91,15 +99,15 @@ CANDIDATES (enriched with live market data):
 {coins_json}
 
 EVALUATION CRITERIA (rank each candidate mentally before choosing):
-1. Momentum clarity — is price action decisive in one direction? (RSI, EMA alignment, candle structure)
-2. Orderbook conviction — does the bid/ask imbalance support the intended direction?
+1. Momentum clarity — is price action decisive in the allowed direction? (RSI, EMA alignment, candle structure)
+2. Orderbook conviction — does the bid/ask imbalance support the allowed direction?
 3. Volatility suitability — is ATR high enough for a meaningful micro move without being chaotic?
 4. Funding rate — avoid heavily negative (for LONG) or positive (for SHORT) funding that fights the trade.
-5. BTC alignment — does the BTC regime support this direction?
+5. Setup quality among allowed-direction candidates — pick the cleanest one.
 
 TASK:
-1. Score and rank all candidates mentally.
-2. Select the single best candidate and direction (LONG or SHORT).
+1. Score and rank all candidates mentally, considering only the allowed direction.
+2. Select the single best candidate and direction (must comply with DIRECTION CONSTRAINT above).
 3. Write a detailed thesis (3–4 sentences) explaining: why this coin, why this direction, what structural level the TP will target, and what makes this the cleanest setup right now.
 
 Reply ONLY valid JSON:
@@ -245,7 +253,16 @@ def run():
     order_size_usd = round(wallet_balance * (order_size_pct / 100), 4)
     print(f"    Wallet: ${wallet_balance} | Order size: ${order_size_usd} USDT ({order_size_pct}%)")
 
-    print(f"✅  BTC regime: {btc['regime']}")
+    regime = btc["regime"]
+    if regime == "BEARISH":
+        allowed_direction = "SHORT"
+        print(f"✅  BTC regime: {regime} → only SHORT entries permitted.")
+    elif regime == "BULLISH":
+        allowed_direction = "LONG"
+        print(f"✅  BTC regime: {regime} → only LONG entries permitted.")
+    else:  # CHOPPY or UNKNOWN
+        allowed_direction = "BOTH"
+        print(f"⚠️  BTC regime: {regime} → both directions permitted (Gemini decides).")
 
     # ── Enrich top 5 candidates ───────────────────────────────────────────────
     top_coins = coins[:5]
@@ -264,19 +281,26 @@ def run():
     # ── Step 1: Choose coin + direction + thesis ───────────────────────────────
     print(f"\n🤖  Step 1: Choosing best candidate from {len(enriched)} coins …")
     try:
-        trade_choice = step1_choose_trade(enriched, btc)
+        trade_choice = step1_choose_trade(enriched, btc, allowed_direction)
         symbol    = trade_choice.get("symbol", enriched[0]["symbol"])
         direction = trade_choice.get("direction", "LONG")
         thesis    = trade_choice.get("thesis", trade_choice.get("why_chosen", ""))
     except Exception as e:
-        print(f"    ⚠️  Gemini step 1 error: {e}. Defaulting to top screener coin (LONG).")
+        print(f"    ⚠️  Gemini step 1 error: {e}. Defaulting to top screener coin.")
         symbol    = enriched[0]["symbol"]
-        direction = "LONG"
+        direction = "SHORT" if allowed_direction == "SHORT" else "LONG"
         thesis    = "Fallback to top screener coin due to API disruption."
         trade_choice = {"symbol": symbol, "direction": direction,
                         "why_chosen": thesis, "thesis": thesis}
 
     trade_choice["thesis"] = thesis
+
+    # ── Hard direction enforcement (belt-and-suspenders after Gemini) ─────────
+    if allowed_direction != "BOTH" and direction != allowed_direction:
+        print(f"    ⛔  Direction override: Gemini returned {direction} but regime requires {allowed_direction}. Correcting.")
+        direction = allowed_direction
+        trade_choice["direction"] = allowed_direction
+
     print(f"    ✅  Selected : {symbol} {direction}")
     print(f"    Why chosen : {trade_choice.get('why_chosen')}")
     print(f"    Thesis     : {thesis}")
