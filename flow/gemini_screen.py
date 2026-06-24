@@ -2,12 +2,13 @@
 gemini_screen.py — AI trade selection and execution parameter generator.
 
 Step 1: Enrich top screener candidates with live orderbook/trade data,
-        then ask Gemini to pick the best coin, direction, and thesis.
+        normalize signals to relative rankings, then ask Gemini to pick
+        the best coin, direction, and thesis.
 Then (pure Python): resolve leverage and margin so order value clears
         the exchange minimum, using the chosen symbol's max leverage.
 Step 2: Fetch a fresh indicator snapshot for the chosen coin, then ask
-        Gemini to calculate entry, TP, and a dynamic RoM target using
-        the fixed leverage/margin from the step above.
+        Gemini for entry, TP, and confidence only. All arithmetic
+        (RoM, RR, price move %) is computed here in Python post-response.
 
 Outputs gemini_decision.json.
 
@@ -23,8 +24,10 @@ from core import exchange, analysis
 from core.gemini import ask_gemini, ask_gemini_structured
 from paths import SCREENER_OUTPUT, GEMINI_DECISION
 
-MIN_RR         = 1.8
-MIN_CONFIDENCE = 60
+MIN_RR              = 1.8
+MIN_CONFIDENCE      = 60
+# Regime-opposing trades (e.g. LONG in BEARISH market) require higher conviction
+MIN_CONFIDENCE_COUNTER_REGIME = 75
 MIN_ORDER_VALUE_USD = 5.1
 
 
@@ -68,25 +71,112 @@ def enrich_coin(coin):
         return {**coin, "enrich_error": str(e)}
 
 
+# ── PRE-RANK COINS (normalize signals before sending to Gemini) ───────────────
+
+def _rank_label(values, reverse=False):
+    """
+    Given a list of (symbol, value) pairs, return a dict of symbol → rank label.
+    reverse=True means higher value = worse (e.g. funding fighting the direction).
+    """
+    valid = [(s, v) for s, v in values if v is not None]
+    if not valid:
+        return {}
+    ranked = sorted(valid, key=lambda x: x[1], reverse=(not reverse))
+    labels = {s: f"#{i+1}/{len(ranked)}" for i, (s, _) in enumerate(ranked)}
+    return labels
+
+
+def prerank_coins(enriched, allowed_direction):
+    """
+    Compute relative signal rankings across all candidates so Gemini sees
+    'RSI rank: #1/5' rather than raw float values that require mental arithmetic.
+    Returns a list of compact dicts — one per coin — ready for the Step 1 prompt.
+    """
+    syms = [c["symbol"] for c in enriched]
+
+    adx_ranks   = _rank_label([(c["symbol"], c.get("adx_15m")) for c in enriched])
+    atr_ranks   = _rank_label([(c["symbol"], c.get("atr_pct")) for c in enriched])
+    vol_ranks   = _rank_label([(c["symbol"], c.get("vol_spike")) for c in enriched])
+    # RSI proximity to 50 (momentum clarity for scalping) — closest to 50 ranks best
+    rsi_vals    = []
+    for c in enriched:
+        rsi = c.get("rsi_15m")
+        rsi_vals.append((c["symbol"], abs(rsi - 50) if rsi else None))
+    rsi_ranks   = _rank_label(rsi_vals, reverse=True)  # smaller distance = better = lower rank number
+
+    # OB bid pct: for LONG higher is better; for SHORT lower is better
+    if allowed_direction == "LONG":
+        ob_vals = [(c["symbol"], c.get("ob_bid_pct")) for c in enriched]
+    elif allowed_direction == "SHORT":
+        ob_vals = [(c["symbol"], 100 - (c.get("ob_bid_pct") or 50)) for c in enriched]
+    else:
+        ob_vals = [(c["symbol"], abs((c.get("ob_bid_pct") or 50) - 50)) for c in enriched]
+    ob_ranks = _rank_label(ob_vals)
+
+    result = []
+    for c in enriched:
+        sym = c["symbol"]
+        fr  = c.get("funding_rate")
+        try:
+            fr_float = float(fr) if fr is not None else None
+        except (ValueError, TypeError):
+            fr_float = None
+
+        # Summarise funding direction relative to trade
+        if fr_float is not None:
+            if allowed_direction == "LONG" and fr_float < -0.0001:
+                funding_note = f"negative ({fr_float:.4f}) — fights LONG"
+            elif allowed_direction == "SHORT" and fr_float > 0.0001:
+                funding_note = f"positive ({fr_float:.4f}) — fights SHORT"
+            elif abs(fr_float) < 0.00005:
+                funding_note = f"neutral ({fr_float:.4f})"
+            else:
+                funding_note = f"favourable ({fr_float:.4f})"
+        else:
+            funding_note = "unknown"
+
+        result.append({
+            "symbol":            sym,
+            "price":             c.get("close"),
+            "adx_15m":          c.get("adx_15m"),
+            "adx_rank":         adx_ranks.get(sym, "N/A"),
+            "atr_pct":          c.get("atr_pct"),
+            "atr_rank":         atr_ranks.get(sym, "N/A"),
+            "vol_spike":        c.get("vol_spike"),
+            "vol_rank":         vol_ranks.get(sym, "N/A"),
+            "rsi_15m":          c.get("rsi_15m"),
+            "rsi_momentum_rank": rsi_ranks.get(sym, "N/A"),
+            "ob_bid_pct":       c.get("ob_bid_pct"),
+            "ob_rank":          ob_ranks.get(sym, "N/A"),
+            "recent_buys":      c.get("recent_buys"),
+            "recent_sells":     c.get("recent_sells"),
+            "funding":          funding_note,
+            "candles_5m_last6": c.get("candles_5m_last6", ""),
+        })
+    return result
+
+
 # ── STEP 1: CHOOSE COIN ───────────────────────────────────────────────────────
 
 def step1_choose_trade(coins, btc, allowed_direction):
-    coins_json = json.dumps([
-        {k: v for k, v in c.items() if k != "candles_5m_last6"}
-        for c in coins
-    ], indent=2)
+    # Pre-rank signals so Gemini compares relative quality, not raw numbers
+    ranked_coins = prerank_coins(coins, allowed_direction)
+    coins_json   = json.dumps(ranked_coins, indent=2)
 
     if allowed_direction == "BOTH":
         direction_rule = "You may select either LONG or SHORT based on setup quality."
     else:
-        direction_rule = f"HARD RULE: You MUST select {allowed_direction} only. Do NOT select the opposite direction under any circumstances — the macro regime forbids it."
+        direction_rule = (
+            f"HARD RULE: You MUST select {allowed_direction} only. "
+            f"Do NOT select the opposite direction under any circumstances — the macro regime forbids it."
+        )
 
     prompt = f"""You are an elite high-frequency scalper selecting the single best micro-scalp trade available right now.
 
 STRATEGY CONTEXT:
 - Goal: Capture a fast, high-probability micro price move using high leverage on a small margin.
-- TP is placed at the nearest credible structural level; the exact return-on-margin target is decided later based on setup quality.
-- No stop loss is used. The position manager handles exits externally.
+- TP is placed at the nearest credible structural level; exact return-on-margin is calculated externally.
+- No stop loss. The position manager handles exits via DCA rescue grid if price moves against us.
 - Minimum acceptable Risk/Reward: {MIN_RR} (move to TP vs distance to nearest invalidation).
 
 DIRECTION CONSTRAINT:
@@ -95,26 +185,26 @@ DIRECTION CONSTRAINT:
 MARKET CONTEXT:
 - BTC regime: {btc['regime']} | Price: ${btc['btc_price']} | RSI 1h: {btc['rsi_1h']} | ADX 1h: {btc['adx_1h']}
 
-CANDIDATES (enriched with live market data):
+CANDIDATES (signals pre-ranked #1=best across all candidates):
 {coins_json}
 
-EVALUATION CRITERIA (rank each candidate mentally before choosing):
-1. Momentum clarity — is price action decisive in the allowed direction? (RSI, EMA alignment, candle structure)
-2. Orderbook conviction — does the bid/ask imbalance support the allowed direction?
-3. Volatility suitability — is ATR high enough for a meaningful micro move without being chaotic?
-4. Funding rate — avoid heavily negative (for LONG) or positive (for SHORT) funding that fights the trade.
-5. Setup quality among allowed-direction candidates — pick the cleanest one.
+EVALUATION CRITERIA — rank each candidate mentally before choosing:
+1. Trend clarity (adx_rank) — strongest trend = most predictable micro move
+2. Momentum clarity (rsi_momentum_rank, vol_rank) — decisive recent volume = conviction
+3. Order book conviction (ob_rank) — imbalance supporting the allowed direction
+4. Volatility suitability (atr_rank) — enough range for a meaningful move, not chaotic
+5. Funding sentiment — avoid tiers where funding fights the trade direction
 
 TASK:
-1. Score and rank all candidates mentally, considering only the allowed direction.
-2. Select the single best candidate and direction (must comply with DIRECTION CONSTRAINT above).
-3. Write a detailed thesis (3–4 sentences) explaining: why this coin, why this direction, what structural level the TP will target, and what makes this the cleanest setup right now.
+1. Score and rank all candidates mentally, using the rank labels as your primary guide.
+2. Select the single best candidate and direction (must comply with DIRECTION CONSTRAINT).
+3. Write a detailed thesis (3–4 sentences): why this coin, why this direction, what structural level the TP will target, what makes this the cleanest setup right now.
 
 Reply ONLY valid JSON:
 {{
   "symbol": "DOGEUSDT",
   "direction": "LONG",
-  "why_chosen": "2-sentence summary",
+  "why_chosen": "2-sentence summary citing specific rank advantages",
   "thesis": "Full 3-4 sentence actionable thesis covering coin selection rationale, directional conviction, target structural level for TP, and current setup quality."
 }}"""
 
@@ -124,6 +214,11 @@ Reply ONLY valid JSON:
 # ── STEP 2: DEFINE SCALPING PARAMETERS ────────────────────────────────────────
 
 def step2_define_params(coin, btc, snap, leverage, order_size_usd):
+    """
+    Gemini's job here: identify structurally clean entry and the nearest
+    credible structural TP level. Nothing else.
+    All arithmetic (RoM, RR, price move %) is computed in Python after this call.
+    """
     symbol    = coin["symbol"]
     direction = coin["direction"]
     thesis    = coin.get("thesis", coin.get("why_chosen", "No thesis provided."))
@@ -135,8 +230,9 @@ def step2_define_params(coin, btc, snap, leverage, order_size_usd):
     ])
 
     swing_high_ref = snap["swing_highs"][-1] if snap["swing_highs"] else "N/A"
+    swing_low_ref  = snap["swing_lows"][-1]  if snap["swing_lows"]  else "N/A"
 
-    prompt = f"""You are an elite high-frequency scalp execution engine. Define precise entry and TP for a trade already selected and analysed. Leverage and margin are fixed — you are not setting them.
+    prompt = f"""You are an elite high-frequency scalp execution engine. Identify the cleanest entry and the nearest credible TP structural level for a trade already selected.
 
 TRADE SELECTION THESIS:
 "{thesis}"
@@ -149,8 +245,7 @@ TRADE DIRECTION:
 
 FIXED EXECUTION PARAMETERS (already determined — do not change):
 - Leverage: {leverage}x
-- Margin (order size): {order_size_usd} USDT
-- Position value: {round(leverage * order_size_usd, 2)} USDT
+- Margin: {order_size_usd} USDT
 
 FRESH MARKET DATA:
 - RSI 15m: {snap['rsi_15m']} | RSI 1h: {snap['rsi_1h']}
@@ -159,37 +254,33 @@ FRESH MARKET DATA:
 - ATR 15m: {snap['atr_15m']} ({snap['atr_pct']}% of price)
 - VWAP 15m: {snap['vwap_15m']} | Above VWAP: {snap['above_vwap']}
 - BB Upper/Lower: {snap['bb_upper']} / {snap['bb_lower']}
-- Swing highs: {snap['swing_highs']}
-- Swing lows: {snap['swing_lows']}
+- Swing highs (resistance): {snap['swing_highs']}
+- Swing lows (support): {snap['swing_lows']}
 - LAST 15 CANDLES (15m):
 {candles_str}
 
-SCALPING MATH & GOALS:
-1. ENTRY: Current close or slightly better if candle structure supports it.
-2. TAKE PROFIT: Nearest credible structural resistance (LONG) or support (SHORT) from candle data or swing levels — consistent with thesis.
-3. RETURN ON MARGIN TARGET: Given the fixed leverage above, judge from the indicators and candle structure how strong this setup is, and pick a realistic RoM target for the TP you choose:
-   - Price Move % = abs(TP - Entry) / Entry
-   - Resulting RoM = Price Move % × {leverage}
-   - Stronger, cleaner setups can justify a higher RoM target; choppier or less convicted setups should use a smaller, nearer TP.
-   - The TP must come from real structure (swing level, candle high/low) — do not pick a TP just to hit a round RoM number.
-4. MINIMUM RR: TP distance / nearest invalidation distance ≥ {MIN_RR}. Reflect weak RR in lower confidence.
-5. CONFIDENCE: Score 0–100 based on indicator alignment, candle momentum, VWAP/BB position, swing level clarity. Below 60 = weak setup.
+YOUR TASK — two structural judgments only:
+1. ENTRY: Current close or slightly better if candle structure supports a tighter fill.
+   - Must be a real price level, not an arbitrary offset.
+2. TAKE PROFIT: The single nearest credible structural level consistent with the thesis.
+   - LONG: nearest resistance from swing highs, candle highs, or BB upper.
+   - SHORT: nearest support from swing lows, candle lows, or BB lower.
+   - Pick the level price is most likely to reach and stall at — not the furthest.
+   - TP must be strictly above entry for LONG, strictly below for SHORT.
+3. CONFIDENCE: 0–100 based on indicator alignment, candle momentum, VWAP/BB position, swing level clarity.
+   - Below 60 = weak setup.
+   - Reference specific data points: e.g. "RSI at 34 recovering, TP at swing high {swing_high_ref}".
 
-RULES:
-- TP strictly above entry for LONG, strictly below for SHORT.
-- No stop loss — set "sl" to 0.0.
-- entry_logic and tp_logic must reference the thesis and specific data points (e.g. "RSI at 34 recovering, TP at swing high {swing_high_ref}").
+DO NOT calculate or include: RoM %, price move %, RR ratio, leverage math. Those are handled externally.
 
 Reply ONLY valid JSON:
 {{
   "entry": 0.0,
   "tp": 0.0,
   "sl": 0.0,
-  "target_move_pct": 0.0,
-  "target_rom_pct": 0.0,
   "confidence": 0,
   "entry_logic": "Specific entry rationale referencing thesis and indicator data",
-  "tp_logic": "Specific TP rationale referencing structural level from thesis"
+  "tp_logic": "Specific TP rationale referencing named structural level"
 }}"""
 
     return ask_gemini_structured(prompt, temperature=0.1)
@@ -200,7 +291,7 @@ Reply ONLY valid JSON:
 def resolve_leverage_and_margin(symbol, order_size_usd, wallet_balance):
     """
     Given the configured margin (order_size_usd) and the symbol's max leverage,
-    determine the leverage to use so that order value (margin x leverage) hits
+    determine the leverage to use so that order value (margin × leverage) hits
     at least MIN_ORDER_VALUE_USD.
 
     Prefers raising leverage. Only raises margin if max leverage isn't enough.
@@ -215,7 +306,6 @@ def resolve_leverage_and_margin(symbol, order_size_usd, wallet_balance):
         leverage = needed_leverage
         was_overridden = False
     else:
-        # Max leverage isn't enough on its own — raise margin to compensate.
         leverage = int(max_leverage)
         new_order_size_usd = round(MIN_ORDER_VALUE_USD / leverage, 4)
         pct_of_balance = round((new_order_size_usd / wallet_balance) * 100, 4) if wallet_balance > 0 else 0
@@ -260,7 +350,7 @@ def run():
     elif regime == "BULLISH":
         allowed_direction = "LONG"
         print(f"✅  BTC regime: {regime} → only LONG entries permitted.")
-    else:  # CHOPPY or UNKNOWN
+    else:
         allowed_direction = "BOTH"
         print(f"⚠️  BTC regime: {regime} → both directions permitted (Gemini decides).")
 
@@ -323,7 +413,18 @@ def run():
         return None
     close = snap["close"]
 
-    # ── Step 2: Entry / TP / Confidence (leverage + margin are fixed) ─────────
+    # ── Determine effective minimum confidence (regime-aware) ─────────────────
+    # Counter-regime trades require higher conviction to compensate for headwinds
+    counter_regime = (
+        (regime == "BEARISH" and direction == "LONG") or
+        (regime == "BULLISH" and direction == "SHORT")
+    )
+    effective_min_conf = MIN_CONFIDENCE_COUNTER_REGIME if counter_regime else MIN_CONFIDENCE
+    if counter_regime:
+        print(f"\n⚠️  Counter-regime trade ({direction} in {regime} market) — "
+              f"confidence threshold raised to {effective_min_conf}/100.")
+
+    # ── Step 2: Entry / TP / Confidence ───────────────────────────────────────
     print(f"\n🤖  Step 2: Calculating execution parameters …")
     params     = None
     entry      = close
@@ -357,13 +458,26 @@ def run():
             "tp_logic":    f"ATR fallback: {move_pct*100}% micro move at {leverage}x.",
         }
 
-    # ── Confidence threshold ───────────────────────────────────────────────────
-    if confidence < MIN_CONFIDENCE:
-        print(f"\n⛔  Confidence {confidence}/100 below minimum {MIN_CONFIDENCE}/100. Skipping trade.")
+    # ── All arithmetic computed here in Python ─────────────────────────────────
+    realized_move_pct = abs(tp - entry) / entry if entry else 0.0
+    realized_rom_pct  = round(realized_move_pct * leverage * 100, 2)
+
+    # Basic RR sanity: estimate invalidation as 1 ATR beyond entry
+    atr = snap.get("atr_15m") or (close * 0.005)
+    est_invalidation_dist = atr
+    tp_dist               = abs(tp - entry)
+    est_rr                = round(tp_dist / est_invalidation_dist, 2) if est_invalidation_dist > 0 else 0
+    if est_rr < MIN_RR:
+        print(f"    ⚠️  Estimated RR {est_rr} below minimum {MIN_RR}. Penalising confidence by 15.")
+        confidence = max(0, confidence - 15)
+
+    # ── Confidence threshold (regime-aware) ───────────────────────────────────
+    if confidence < effective_min_conf:
+        print(f"\n⛔  Confidence {confidence}/100 below minimum {effective_min_conf}/100. Skipping trade.")
         decision = {
             "timestamp":  datetime.now(timezone.utc).isoformat(),
             "verdict":    "SKIP",
-            "reason":     f"Confidence {confidence}/100 below minimum {MIN_CONFIDENCE}/100.",
+            "reason":     f"Confidence {confidence}/100 below minimum {effective_min_conf}/100.",
             "symbol":     symbol,
             "confidence": confidence,
         }
@@ -372,9 +486,6 @@ def run():
         return None
 
     # ── Build and save decision ────────────────────────────────────────────────
-    realized_move_pct = abs(tp - entry) / entry if entry else 0.0
-    realized_rom_pct  = round(realized_move_pct * leverage * 100, 2)
-
     decision = {
         "timestamp":         datetime.now(timezone.utc).isoformat(),
         "symbol":            symbol,
@@ -387,11 +498,13 @@ def run():
         "margin_size_usd":   order_size_usd,
         "margin_overridden": was_overridden,
         "target_return_pct": f"{realized_rom_pct}%",
+        "estimated_rr":      est_rr,
         "why_chosen":        trade_choice.get("why_chosen"),
         "thesis":            thesis,
         "entry_logic":       params.get("entry_logic", "") if params else "",
         "tp_logic":          params.get("tp_logic", "") if params else "",
         "btc_regime":        btc["regime"],
+        "counter_regime":    counter_regime,
     }
 
     with open(GEMINI_DECISION, "w") as f:
@@ -407,7 +520,10 @@ def run():
     print(f"  Stop Loss (SL)   : NONE (Managed externally)")
     print(f"  Leverage         : {decision['leverage']}x" + (" (margin overridden)" if was_overridden else ""))
     print(f"  Confidence       : {decision['confidence']}/100")
+    print(f"  Estimated RR     : {est_rr}x")
     print(f"  Realized RoM     : {decision['target_return_pct']} on Margin")
+    if counter_regime:
+        print(f"  ⚠️  Counter-Regime Trade (conf. threshold was {effective_min_conf})")
     print(f"{'═'*50}")
     print(f"\n✅  Saved to gemini_decision.json\n")
     return decision

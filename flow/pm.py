@@ -5,13 +5,18 @@ Continuously audits active positions and wallet balances on Bybit, consults Gemi
 real-time risk evaluations, and dynamically manages a matched safety DCA entry ladder
 with natively attached partial TP limits.
 
-TP Management Policy:
-- DCA limit orders are placed with embedded partial TPs — always.
-- Standalone reduceOnly close orders: only created if the active position has NO existing
-  reduceOnly coverage on the correct close side. If any coverage exists, it is left
-  completely untouched. New standalone TPs are only placed to fill a gap (uncovered qty).
-
-All order placement is delegated to core/exchange.py.
+GEMINI / PYTHON DIVISION OF LABOUR:
+  Gemini decides:   HOLD / REPLACE_GRID / CRITICAL_EXIT
+                    Structural zone anchors (price references) for DCA tiers
+                    Structural TP zone anchors for each tier
+                    Whether current TPs are stale
+  Python handles:   ALL price validation and clamping
+                    ATR spacing enforcement between tiers
+                    Direction guards (DCA below mark for LONG, above for SHORT)
+                    Qty sizing, min_qty, tick_size rounding
+                    Staircase ordering and de-duplication of TPs
+                    Minimum profit validation on every paired TP
+                    RoM / RR calculations
 
 Run standalone:
     python3 -m flow.pm
@@ -31,11 +36,13 @@ from paths import LAST_ORDER, GEMINI_DECISION, PM_HISTORY, PM_STATE
 
 # ── CONFIGURATION & LIMITS ────────────────────────────────────────────────────
 
-MAX_DCA_TIERS           = 3     # Maximum number of scaling safety levels allowed
-DCA_MIN_DISTANCE_ATR    = 0.5   # Minimum ATR multiples between mark price and DCA entry
-MAX_TOTAL_ALLOCATION_USD = 25.0  # Absolute guardrail to prevent runaway exposure
-TP_RECALIBRATE_INTERVAL = 3600  # Seconds between TP recalibrations (1 hour)
-TP_MIN_UNITS            = 2     # Minimum filled units before TP management activates
+MAX_DCA_TIERS            = 3      # Maximum number of scaling safety levels allowed
+DCA_MIN_DISTANCE_ATR     = 0.5    # Minimum ATR multiples between mark and first DCA
+DCA_TIER_SPACING_ATR     = 0.4    # Minimum ATR spacing between consecutive DCA tiers
+MAX_TOTAL_ALLOCATION_USD = 25.0   # Absolute guardrail to prevent runaway exposure
+TP_RECALIBRATE_INTERVAL  = 3600   # Seconds between TP recalibrations (1 hour)
+TP_MIN_UNITS             = 2      # Minimum filled units before TP management activates
+MIN_TP_PROFIT_ATR        = 0.3    # Minimum TP distance from DCA entry in ATR units
 
 
 # ── LOGGING ───────────────────────────────────────────────────────────────────
@@ -82,7 +89,6 @@ def load_trade_leverage(config_leverage):
         print(f"📂 Trade leverage fallback to config.LEVERAGE: {original_leverage}x")
 
     if order_size_usd is None:
-        # Last-resort fallback: use ORDER_SIZE_PCT against a default $100 balance
         order_size_pct = getattr(config, "ORDER_SIZE_PCT", 0.25)
         order_size_usd = round(100 * (order_size_pct / 100), 4)
         print(f"⚠️  order_size_usd not found in artifacts — fallback: ${order_size_usd}")
@@ -113,78 +119,77 @@ def consult_gemini_grid(symbol, side, total_active_qty, unit_qty, active_units_c
                         entry_price, mark_price, original_leverage, unrealized_pnl, pnl_pct,
                         open_dca_orders, atr_15m, rsi_15m, highs, lows, bid_ratio,
                         balance_info, order_size_usd, btc):
-    """Tactical consultation with Gemini Autonomous Grid Engine."""
-    prompt = f"""You are a hyper-focused high-frequency scalping risk manager responsible for grid calibration on an active leveraged position.
+    """
+    Tactical consultation with Gemini Autonomous Grid Engine.
 
-Our priority is fast turnover (seconds to minutes): tight DCA safety nets, quick re-entry at structural demand/supply, and embedded per-tier exits that lock small profits before structure deteriorates.
+    Gemini returns structural ZONE ANCHORS — price reference levels it identifies
+    as meaningful demand/supply zones. Python then slots DCA tiers into those zones
+    with correct ATR spacing, direction validation, sizing, and rounding applied.
 
-PORTFOLIO DETAILS:
-- Total Wallet Balance: {balance_info['total_wallet_balance']} USDT
-- Available Trading Balance: {balance_info['available_balance']} USDT
-- Target Margin per DCA Tier: {order_size_usd} USDT
+    Gemini does NOT return exact entry_price values — those are computed here.
+    """
+    prompt = f"""You are a high-frequency scalping risk manager auditing an active leveraged position's DCA safety grid.
 
 ACTIVE POSITION STATE:
 - Symbol: {symbol}
 - Direction: {"LONG (Buy)" if side == "Buy" else "SHORT (Sell)"}
-- Combined Active Position Size: {total_active_qty} units
-- Single Layer Size: {unit_qty} units (= {order_size_usd} margin at {original_leverage}x)
-- Total Active Filled Layers: {active_units_count} layers
+- Position Size: {total_active_qty} units ({active_units_count} filled layers)
 - Average Entry Price: {entry_price}
 - Current Mark Price: {mark_price}
 - Leverage: {original_leverage}x
 - Unrealized PnL: {unrealized_pnl} USDT ({pnl_pct:.2f}% on margin)
-- Existing open DCA safety orders: {len(open_dca_orders)} tiers
+- Existing open DCA orders: {len(open_dca_orders)} tiers
+- Available balance: {balance_info['available_balance']} USDT
 
 BTC MACRO REGIME:
 - Regime: {btc['regime']} | Price: ${btc['btc_price']} | RSI 1h: {btc['rsi_1h']} | ADX 1h: {btc['adx_1h']}
-- EMA20/50 1h: {btc['ema20_1h']}/{btc['ema50_1h']} | 4h: {btc['ema20_4h']}/{btc['ema50_4h']}
-- Use this to weight CRITICAL_EXIT more heavily if the regime opposes the trade direction (e.g. BEARISH regime on a LONG).
+- Weight CRITICAL_EXIT more heavily if regime strongly opposes trade direction.
 
 MARKET CONTEXT:
-- 15m ATR: {atr_15m} ({(atr_15m/mark_price)*100:.3f}% of price) — your volatility ruler
+- 15m ATR: {atr_15m} ({(atr_15m/mark_price)*100:.3f}% of price)
 - 15m RSI: {rsi_15m}
 - Recent Swing Highs (resistance): {highs}
 - Recent Swing Lows (support): {lows}
 - Orderbook Bid/Ask Depth Ratio: {bid_ratio:.2f} (>0.5 = bid-heavy, <0.5 = ask-heavy)
 
-YOUR TASK — DCA GRID CALIBRATION:
-Decide whether the current safety grid needs replacing, and if so, propose up to {MAX_DCA_TIERS} new DCA limit entry tiers.
+DECISION LOGIC:
+- HOLD: Grid appropriately placed. No recalibration needed.
+- REPLACE_GRID: Grid stale, misaligned, or price moved enough that levels are no longer meaningful.
+- CRITICAL_EXIT: Acute danger — approaching liquidation, catastrophic structure break, runaway adverse move.
 
-Decision logic to apply:
-- HOLD: Grid is appropriately placed relative to current structure. No recalibration needed.
-- REPLACE_GRID: Grid is stale, misaligned with current structure, or price has moved enough that existing levels are no longer meaningful safety nets. Propose fresh tiers.
-- CRITICAL_EXIT: Position is in acute danger (approaching liquidation, catastrophic structure break, runaway adverse move). Close immediately via market order.
+FOR REPLACE_GRID — provide structural ZONE ANCHORS (not exact order prices):
+- "dca_zones": Price levels where you see meaningful demand (LONG) or supply (SHORT) concentration.
+  These are your structural reference points — demand zones, prior swing lows/highs, BB bands.
+  Provide up to {MAX_DCA_TIERS} zones. Python will slot the actual orders relative to these zones
+  with proper ATR spacing and direction validation applied automatically.
+- "tp_zones": For each DCA zone, the structural TP target above (LONG) or below (SHORT).
+  Where do you expect price to stall/reverse after bouncing from that demand/supply zone?
+  Target the nearest credible resistance (LONG) or support (SHORT) — realistic micro-scalp exits.
 
-For each DCA tier you propose:
-- "entry_price": Place below current demand zones for LONG, above resistance for SHORT. Space tiers {DCA_MIN_DISTANCE_ATR}x–1.2x ATR apart. Do not cluster — each tier must serve a distinct structural purpose.
-- "paired_tp": The exit price for that specific tier if it fills. Target the nearest credible structural resistance (LONG) or support (SHORT) above/below entry. This should be a realistic micro-scalp exit — where price is structurally likely to stall — not an arbitrary offset.
-
-Return:
-- "action": one of ["HOLD", "REPLACE_GRID", "CRITICAL_EXIT"]
-- "dca_tiers": array of up to {MAX_DCA_TIERS} objects with "entry_price" and "paired_tp"
-- "reason": technically grounded explanation — cite the specific ATR context, RSI state, swing levels, and orderbook imbalance that drove your decision. Be specific, not generic.
+Be specific in your reason: cite ATR context, RSI state, swing levels, and orderbook imbalance.
 """
 
-    system_instruction = "You are a self-correcting autonomous scalping risk engine. Your primary goals are: preserving capital with quick entries/profitable exits, deploying tight safety grids to exploit volatility, and executing fast, realistic take-profits."
+    system_instruction = (
+        "You are a self-correcting autonomous scalping risk engine. "
+        "Identify structural zones with precision. Do not do arithmetic — "
+        "zone identification and structural judgment are your only tasks."
+    )
 
     schema = {
         "type": "OBJECT",
         "properties": {
-            "action": {"type": "STRING", "enum": ["HOLD", "REPLACE_GRID", "CRITICAL_EXIT"]},
-            "dca_tiers": {
-                "type": "ARRAY",
-                "items": {
-                    "type": "OBJECT",
-                    "properties": {
-                        "entry_price": {"type": "NUMBER"},
-                        "paired_tp":   {"type": "NUMBER"},
-                    },
-                    "required": ["entry_price", "paired_tp"],
-                },
+            "action":    {"type": "STRING", "enum": ["HOLD", "REPLACE_GRID", "CRITICAL_EXIT"]},
+            "dca_zones": {
+                "type":  "ARRAY",
+                "items": {"type": "NUMBER"},
+            },
+            "tp_zones": {
+                "type":  "ARRAY",
+                "items": {"type": "NUMBER"},
             },
             "reason": {"type": "STRING"},
         },
-        "required": ["action", "dca_tiers", "reason"],
+        "required": ["action", "dca_zones", "tp_zones", "reason"],
     }
 
     print("🧠 Consulting Gemini Autonomous Grid Engine for strategic decisions...")
@@ -194,7 +199,8 @@ Return:
         print(f"⚠️ Grid Decision Engine error: {e}. Defaulting to HOLD position.")
         decision = {
             "action":    "HOLD",
-            "dca_tiers": [],
+            "dca_zones": [],
+            "tp_zones":  [],
             "reason":    f"Fallback to HOLD due to engine communication failure: {str(e)}",
         }
     return decision
@@ -206,78 +212,71 @@ def consult_gemini_tp_recalibrate(symbol, side, total_active_qty, unit_qty,
                                    existing_tp_orders, atr_15m, rsi_15m,
                                    highs, lows, bid_ratio, order_size_usd, btc):
     """
-    Hourly TP recalibration consultation. Sends full position state, existing TP
-    orders, and live market data to Gemini and asks whether TPs should stay as-is
-    or be replaced with new prices.
+    Hourly TP recalibration consultation.
+
+    Gemini returns structural TARGET ZONES — price levels it identifies as
+    meaningful resistance (LONG) or support (SHORT). Python converts these
+    to valid, sized, de-duplicated, directionally correct orders.
     """
-    existing_tp_summary = []
-    for o in existing_tp_orders:
-        existing_tp_summary.append({
-            "price": float(o.get("price", 0)),
-            "qty":   float(o.get("qty", 0)),
-        })
+    existing_tp_summary = [
+        {"price": float(o.get("price", 0)), "qty": float(o.get("qty", 0))}
+        for o in existing_tp_orders
+    ]
 
-    prompt = f"""You are a precise scalping exit strategist performing an hourly review of active take-profit orders on a leveraged position.
-
-Your job is to assess whether the existing TP orders are still well-placed relative to current market structure, or whether they should be replaced with better-calibrated targets.
+    prompt = f"""You are a scalping exit strategist performing an hourly review of active take-profit orders on a leveraged position.
 
 POSITION STATE:
 - Symbol: {symbol}
 - Direction: {"LONG (Buy)" if side == "Buy" else "SHORT (Sell)"}
-- Total Position Size: {total_active_qty} units across {active_units_count} filled layers
-- Layer Unit Size: {unit_qty} units (= {order_size_usd} margin at {original_leverage}x)
+- Position Size: {total_active_qty} units across {active_units_count} filled layers
 - Average Entry Price: {entry_price}
 - Current Mark Price: {mark_price}
 - Leverage: {original_leverage}x
 - Unrealized PnL: {unrealized_pnl} USDT ({pnl_pct:.2f}% on margin)
-
-WALLET:
-- Total Wallet Balance: (available in context)
-- Margin at risk: {round(total_active_qty * entry_price / original_leverage, 4)} USDT
 
 EXISTING TP ORDERS (currently live on exchange):
 {json.dumps(existing_tp_summary, indent=2) if existing_tp_summary else "None"}
 
 BTC MACRO REGIME:
 - Regime: {btc['regime']} | Price: ${btc['btc_price']} | RSI 1h: {btc['rsi_1h']} | ADX 1h: {btc['adx_1h']}
-- EMA20/50 1h: {btc['ema20_1h']}/{btc['ema50_1h']} | 4h: {btc['ema20_4h']}/{btc['ema50_4h']}
-- If the regime opposes the trade direction, prefer tighter (nearer) TP targets to lock gains faster rather than reaching for distant levels.
+- If regime opposes trade direction, prefer tighter TPs to lock gains faster.
 
 MARKET CONTEXT:
-- 15m ATR: {atr_15m} ({(atr_15m / mark_price) * 100:.3f}% of price) — volatility ruler
+- 15m ATR: {atr_15m} ({(atr_15m / mark_price) * 100:.3f}% of price)
 - 15m RSI: {rsi_15m}
-- Recent Swing Highs (resistance): {highs}
-- Recent Swing Lows (support): {lows}
-- Orderbook Bid/Ask Depth Ratio: {bid_ratio:.2f} (>0.5 = bid-heavy, <0.5 = ask-heavy)
+- Swing Highs (resistance): {highs}
+- Swing Lows (support): {lows}
+- Orderbook Bid/Ask Depth Ratio: {bid_ratio:.2f}
 
-YOUR TASK:
-Review the existing TP orders against current structure. Decide:
-- HOLD: Existing TPs are still well-placed. Price targets remain structurally valid. No action needed.
-- REPLACE: Existing TPs are stale, wrongly priced, or structure has shifted enough that better targets exist. Provide {active_units_count} replacement prices.
+YOUR TASK — structural judgment only:
+Assess whether existing TP orders are still aligned with current structure.
 
-Rules for REPLACE targets:
-- One target per active layer, ordered nearest to furthest from current mark price.
-- Each target must be on the profitable side: above mark for LONG, below mark for SHORT.
-- Price at structurally meaningful levels — resistance clusters for LONG, support for SHORT.
-- Stagger targets as an ascending staircase (LONG) or descending staircase (SHORT). No clustering.
-- If in drawdown and bounce is capped, it is acceptable to set near-breakeven targets to reduce exposure.
+- HOLD: TPs are well-placed. No action needed.
+- REPLACE: Structure has shifted. Provide {active_units_count} structural TARGET ZONES.
 
-Return:
-- "action": "HOLD" or "REPLACE"
-- "tp_targets": array of {active_units_count} prices (required if REPLACE, empty if HOLD)
-- "reason": specific explanation citing ATR, RSI, swing levels, and why existing TPs are valid or stale
+FOR REPLACE — provide structural TARGET ZONES (not exact order prices):
+- "tp_target_zones": List of {active_units_count} price levels where you see meaningful
+  resistance (LONG) or support (SHORT) — where price is structurally likely to stall.
+  Order nearest-to-furthest from current mark price.
+  Python will handle direction validation, qty sizing, de-duplication, and rounding.
+
+Do NOT calculate: qty per zone, exact order sizes, staircase arithmetic. Those are handled externally.
 """
 
-    system = "You are a surgical scalping exit engine performing an hourly TP audit. Be precise and realistic. Only recommend REPLACE when structure has genuinely shifted enough to warrant it."
+    system = (
+        "You are a surgical scalping exit engine performing an hourly TP audit. "
+        "Identify structural levels with precision. Only recommend REPLACE when structure "
+        "has genuinely shifted. Do not do arithmetic."
+    )
 
     schema = {
         "type": "OBJECT",
         "properties": {
-            "action":     {"type": "STRING", "enum": ["HOLD", "REPLACE"]},
-            "tp_targets": {"type": "ARRAY", "items": {"type": "NUMBER"}},
-            "reason":     {"type": "STRING"},
+            "action":          {"type": "STRING", "enum": ["HOLD", "REPLACE"]},
+            "tp_target_zones": {"type": "ARRAY", "items": {"type": "NUMBER"}},
+            "reason":          {"type": "STRING"},
         },
-        "required": ["action", "tp_targets", "reason"],
+        "required": ["action", "tp_target_zones", "reason"],
     }
 
     print("🧠 Consulting Gemini for hourly TP recalibration...")
@@ -287,7 +286,7 @@ Return:
         return result
     except Exception as e:
         print(f"⚠️ TP recalibration Gemini call failed: {e}. Defaulting to HOLD.")
-        return {"action": "HOLD", "tp_targets": [], "reason": f"Fallback to HOLD due to error: {e}"}
+        return {"action": "HOLD", "tp_target_zones": [], "reason": f"Fallback to HOLD due to error: {e}"}
 
 
 # ── RISK ACTIONS ──────────────────────────────────────────────────────────────
@@ -305,10 +304,74 @@ def execute_critical_exit(symbol, size, side, position_idx, reason):
         print(f"❌ Emergency close rejected: {ex}")
 
 
-def execute_replace_grid(symbol, side, position_idx, open_dca_orders, dca_tiers,
+def _build_dca_price(zone_anchor, side, mark_price, atr_15m, tier_index,
+                     deployed_prices, tick_size):
+    """
+    Convert a structural zone anchor from Gemini into a validated, spaced DCA entry price.
+
+    Rules applied (all in Python — Gemini never does this math):
+    1. Must be on the correct side of mark (below for LONG, above for SHORT).
+    2. Must be at least DCA_MIN_DISTANCE_ATR × ATR from mark.
+    3. Must be at least DCA_TIER_SPACING_ATR × ATR from every already-deployed tier.
+    4. Rounded to tick_size.
+    If the zone_anchor violates rule 1 or 2, we snap it to the minimum safe distance.
+    """
+    atr_offset_min  = atr_15m * DCA_MIN_DISTANCE_ATR
+    atr_offset_tier = atr_15m * DCA_TIER_SPACING_ATR
+
+    if side == "Buy":  # LONG — DCA below mark
+        # Snap to minimum safe distance from mark
+        max_safe = mark_price - atr_offset_min
+        price    = min(zone_anchor, max_safe)
+        # Enforce spacing from already-deployed tiers
+        for prev in deployed_prices:
+            if price > prev - atr_offset_tier:
+                price = prev - atr_offset_tier
+    else:  # SHORT — DCA above mark
+        min_safe = mark_price + atr_offset_min
+        price    = max(zone_anchor, min_safe)
+        for prev in deployed_prices:
+            if price < prev + atr_offset_tier:
+                price = prev + atr_offset_tier
+
+    return exchange._round_price(price, tick_size)
+
+
+def _build_tp_price(tp_zone, dca_price, side, atr_15m, tick_size):
+    """
+    Convert a structural TP zone anchor into a validated paired TP price.
+
+    Rules:
+    1. Must be on the profitable side of the DCA entry (above for LONG, below for SHORT).
+    2. Must be at least MIN_TP_PROFIT_ATR × ATR from the DCA entry.
+    3. Rounded to tick_size.
+    """
+    min_profit_dist = atr_15m * MIN_TP_PROFIT_ATR
+
+    if side == "Buy":  # LONG — TP above DCA entry
+        min_tp = dca_price + min_profit_dist
+        price  = max(tp_zone, min_tp)
+    else:  # SHORT — TP below DCA entry
+        max_tp = dca_price - min_profit_dist
+        price  = min(tp_zone, max_tp)
+
+    return exchange._round_price(price, tick_size)
+
+
+def execute_replace_grid(symbol, side, position_idx, open_dca_orders, dca_zones, tp_zones,
                          order_size_usd, original_leverage, mark_price, atr_15m,
                          min_qty, qty_step, tick_size):
-    """Purges the old safety grid and deploys the new calibrated DCA layers."""
+    """
+    Purges the old safety grid and deploys new calibrated DCA layers.
+
+    Takes Gemini's structural zone anchors and:
+    - Validates direction (below mark for LONG, above for SHORT)
+    - Enforces ATR spacing between tiers
+    - Validates that paired TPs are profitable (above DCA entry for LONG, below for SHORT)
+    - Enforces minimum profit distance on every TP
+    - Sizes quantities from order_size_usd × leverage / price
+    - Rounds all prices and quantities to exchange precision
+    """
     print("🔄 Recalibrating safety DCA layers...")
 
     # Purge legacy DCA orders
@@ -319,36 +382,40 @@ def execute_replace_grid(symbol, side, position_idx, open_dca_orders, dca_tiers,
         except Exception as ex:
             print(f"⚠️ Failed to purge old DCA order: {ex}")
 
-    deployed_dca_orders  = []
-    total_deployed_usd   = 0.0
+    deployed_dca_orders = []
+    deployed_prices     = []  # track for inter-tier spacing
+    total_deployed_usd  = 0.0
 
-    for i, tier in enumerate(dca_tiers[:MAX_DCA_TIERS]):
+    # Pad zone lists if Gemini returned fewer than requested
+    n_tiers = min(len(dca_zones), MAX_DCA_TIERS) if dca_zones else 0
+    if n_tiers == 0:
+        print("   ⚠️  No DCA zones returned by Gemini. Grid not replaced.")
+        return deployed_dca_orders
+
+    for i in range(n_tiers):
         if total_deployed_usd + order_size_usd > MAX_TOTAL_ALLOCATION_USD:
             print(f"   ⛔ Allocation cap ${MAX_TOTAL_ALLOCATION_USD} reached. Skipping tier {i+1} and beyond.")
             break
 
-        raw_entry = float(tier["entry_price"])
-        raw_tp    = float(tier["paired_tp"])
+        raw_zone    = float(dca_zones[i])
+        raw_tp_zone = float(tp_zones[i]) if i < len(tp_zones) else None
 
-        dca_price = exchange._round_price(raw_entry, tick_size)
-        tp_price  = exchange._round_price(raw_tp, tick_size)
+        # ── Build validated DCA price ────────────────────────────────────────
+        dca_price = _build_dca_price(
+            raw_zone, side, mark_price, atr_15m, i, deployed_prices, tick_size
+        )
 
-        # Hard directional check
-        if side == "Buy" and dca_price >= mark_price:
-            print(f"   ⛔ Tier {i+1} DCA price {dca_price} >= mark {mark_price} for LONG. Skipping.")
-            continue
-        if side == "Sell" and dca_price <= mark_price:
-            print(f"   ⛔ Tier {i+1} DCA price {dca_price} <= mark {mark_price} for SHORT. Skipping.")
-            continue
+        # ── Build validated TP price ─────────────────────────────────────────
+        if raw_tp_zone is not None:
+            tp_price = _build_tp_price(raw_tp_zone, dca_price, side, atr_15m, tick_size)
+        else:
+            # Fallback: 0.5 ATR beyond DCA entry
+            fallback_offset = atr_15m * 0.5
+            raw_fallback    = dca_price + fallback_offset if side == "Buy" else dca_price - fallback_offset
+            tp_price        = _build_tp_price(raw_fallback, dca_price, side, atr_15m, tick_size)
+            print(f"   ℹ️  Tier {i+1}: no TP zone provided — using ATR fallback TP {tp_price}")
 
-        # Safety distance check
-        atr_offset = (atr_15m * DCA_MIN_DISTANCE_ATR) if atr_15m else (mark_price * 0.005)
-        if side == "Buy" and dca_price > (mark_price - atr_offset):
-            dca_price = exchange._round_price(mark_price - atr_offset, tick_size)
-        elif side == "Sell" and dca_price < (mark_price + atr_offset):
-            dca_price = exchange._round_price(mark_price + atr_offset, tick_size)
-
-        # Sizing
+        # ── Sizing ───────────────────────────────────────────────────────────
         position_size_usd = order_size_usd * original_leverage
         if position_size_usd < 5.0:
             position_size_usd = 5.1
@@ -357,23 +424,24 @@ def execute_replace_grid(symbol, side, position_idx, open_dca_orders, dca_tiers,
         if dca_qty < min_qty:
             dca_qty = min_qty
         if dca_qty * dca_price < 5.0:
-            # _round_qty floors, so use ceil to guarantee we clear the $5 minimum
-            steps = math.ceil((5.1 / dca_price) / qty_step)
+            steps   = math.ceil((5.1 / dca_price) / qty_step)
             dca_qty = round(steps * qty_step, len(str(qty_step).split(".")[-1]))
             if dca_qty < min_qty:
                 dca_qty = min_qty
 
-        print(f"   [Tier {i+1}] Deploying DCA limit + TP ({exchange.TP_ORDER_TYPE}): "
+        print(f"   [Tier {i+1}] DCA limit + TP ({exchange.TP_ORDER_TYPE}): "
               f"{dca_qty} units at {dca_price} (TP: {tp_price}) "
-              f"[Val: ${round(dca_qty * dca_price, 2)}]...")
+              f"[Zone anchor: {raw_zone:.4f}] [Val: ${round(dca_qty * dca_price, 2)}]")
+
         try:
             r = exchange.place_dca_order(symbol, side, position_idx, dca_price, tp_price, dca_qty, qty_step)
             time.sleep(0.1)
             if r.get("retCode") == 0:
                 deployed_dca_orders.append({"qty": dca_qty, "entry_price": dca_price})
+                deployed_prices.append(dca_price)
                 total_deployed_usd += order_size_usd
                 log_risk_action(symbol, f"DCA_TIER_{i+1}", dca_qty, dca_price,
-                                f"Deployed with {exchange.TP_ORDER_TYPE} TP at {tp_price}")
+                                f"Zone anchor {raw_zone:.4f} → placed at {dca_price} | TP {tp_price}")
             else:
                 print(f"   ⚠️ Exchange rejected Tier {i+1}: {r.get('retMsg')} (Code: {r.get('retCode')})")
         except Exception as ex:
@@ -387,9 +455,12 @@ def manage_tp_orders(symbol, side, position_idx, active_tp_orders, total_active_
                      original_leverage, unrealized_pnl, pnl_pct, atr_15m, rsi_15m,
                      highs, lows, bid_ratio, order_size_usd, min_qty, qty_step, tick_size, btc):
     """
-    Hourly TP recalibration. Sends full position state, existing TP orders, and live
-    market data to Gemini. Cancels and redeploys TPs if Gemini says REPLACE,
-    leaves them untouched if HOLD.
+    Hourly TP recalibration. Sends full position state and existing TP orders to Gemini.
+    Gemini returns structural TARGET ZONES. Python converts these to valid orders:
+    - Direction validation (profitable side of mark)
+    - Qty sizing from margin/leverage
+    - De-duplication via staircase spacing
+    - tick_size rounding
     """
     tp_close_side = "Sell" if side == "Buy" else "Buy"
 
@@ -401,14 +472,14 @@ def manage_tp_orders(symbol, side, position_idx, active_tp_orders, total_active_
 
     print(f"\n📋 Hourly TP recalibration — {len(directional_tp_orders)} existing standalone TP order(s) found.")
 
-    decision    = consult_gemini_tp_recalibrate(
+    decision      = consult_gemini_tp_recalibrate(
         symbol, side, total_active_qty, unit_qty, active_units_count,
         entry_price, mark_price, original_leverage, unrealized_pnl, pnl_pct,
         directional_tp_orders, atr_15m, rsi_15m, highs, lows, bid_ratio, order_size_usd, btc,
     )
-    action      = decision.get("action", "HOLD")
-    raw_targets = decision.get("tp_targets", [])
-    tp_reason   = decision.get("reason", "")
+    action        = decision.get("action", "HOLD")
+    raw_zones     = decision.get("tp_target_zones", [])
+    tp_reason     = decision.get("reason", "")
 
     if action == "HOLD":
         print("✅ Gemini: existing TPs are well-placed. No changes made.")
@@ -423,45 +494,42 @@ def manage_tp_orders(symbol, side, position_idx, active_tp_orders, total_active_
         except Exception as ex:
             print(f"   ⚠️ Failed to cancel TP order {o.get('orderId')}: {ex}")
 
-    # Build new TP grid from Gemini's targets
-    # Resolve price first, then derive qty from margin so each layer reflects
-    # actual position size at that price (order_size_usd * leverage / tp_price).
+    # ── Build TP grid from Gemini's structural target zones ───────────────────
+    # Python resolves every price: direction guard, minimum profit, spacing, rounding.
     position_size_usd = order_size_usd * original_leverage
     qty_decimals      = len(str(qty_step).split(".")[-1])
     profit_spacing    = (atr_15m * 0.6) if atr_15m else (entry_price * 0.003)
+    min_profit_dist   = (atr_15m * MIN_TP_PROFIT_ATR) if atr_15m else (entry_price * 0.002)
     allocated_qty     = 0.0
 
     tp_grid = []
     for layer_idx in range(active_units_count):
-        # ── 1. Resolve price ────────────────────────────────────────────────
+        # ── 1. Resolve price from zone anchor ──────────────────────────────
         p_price = 0.0
-        if layer_idx < len(raw_targets):
-            candidate = exchange._round_price(float(raw_targets[layer_idx]), tick_size)
+        if layer_idx < len(raw_zones):
+            candidate = exchange._round_price(float(raw_zones[layer_idx]), tick_size)
+            # Direction guard: must be on profitable side of mark
             if side == "Buy" and candidate > mark_price:
+                # Additionally enforce minimum profit from entry
+                if candidate < entry_price + min_profit_dist:
+                    candidate = exchange._round_price(entry_price + min_profit_dist * (layer_idx + 1), tick_size)
                 p_price = candidate
             elif side == "Sell" and candidate < mark_price:
+                if candidate > entry_price - min_profit_dist:
+                    candidate = exchange._round_price(entry_price - min_profit_dist * (layer_idx + 1), tick_size)
                 p_price = candidate
             else:
-                print(f"   ⚠️ Layer {layer_idx + 1}: Gemini target {candidate} wrong side of mark {mark_price}. Using ATR fallback.")
+                print(f"   ⚠️ Layer {layer_idx + 1}: zone {candidate} wrong side of mark {mark_price}. Using ATR fallback.")
 
         if p_price <= 0.0:
-            scaling_multiplier = 1.0 + (layer_idx * 0.5)
-            if side == "Buy":
-                p_price = exchange._round_price(entry_price + (profit_spacing * scaling_multiplier), tick_size)
-                if p_price <= mark_price:
-                    p_price = exchange._round_price(
-                        mark_price + (atr_15m * 0.3 if atr_15m else mark_price * 0.001) * (layer_idx + 1), tick_size
-                    )
-            else:
-                p_price = exchange._round_price(entry_price - (profit_spacing * scaling_multiplier), tick_size)
-                if p_price >= mark_price:
-                    p_price = exchange._round_price(
-                        mark_price - (atr_15m * 0.3 if atr_15m else mark_price * 0.001) * (layer_idx + 1), tick_size
-                    )
+            # ATR-based fallback: stagger from entry or mark (whichever is profitable)
+            base   = max(entry_price, mark_price) if side == "Buy" else min(entry_price, mark_price)
+            offset = profit_spacing * (layer_idx + 1)
+            raw    = base + offset if side == "Buy" else base - offset
+            p_price = exchange._round_price(raw, tick_size)
 
-        # ── 2. Derive qty from margin size at this price ────────────────────
+        # ── 2. Derive qty from margin size at this price ───────────────────
         if layer_idx == active_units_count - 1:
-            # Last layer: cover whatever remains to close the full position
             layer_qty = round(total_active_qty - allocated_qty, qty_decimals)
         else:
             layer_qty = exchange._round_qty(position_size_usd / p_price, qty_step)
@@ -472,19 +540,20 @@ def manage_tp_orders(symbol, side, position_idx, active_tp_orders, total_active_
         tp_grid.append({"qty": layer_qty, "tp_price": p_price})
         allocated_qty = round(allocated_qty + layer_qty, qty_decimals)
 
-    # Staircase de-duplication
+    # ── Staircase de-duplication ──────────────────────────────────────────────
     seen_prices = {}
     for idx, tp_item in enumerate(tp_grid):
         raw_price = tp_item["tp_price"]
         if raw_price in seen_prices:
             seen_prices[raw_price] += 1
-            step_offset = (atr_15m * 0.1) if atr_15m else (raw_price * 0.0008)
-            adjusted = raw_price + (seen_prices[raw_price] * step_offset) if side == "Buy" \
-                       else raw_price - (seen_prices[raw_price] * step_offset)
+            step_offset = (atr_15m * 0.15) if atr_15m else (raw_price * 0.001)
+            adjusted    = raw_price + (seen_prices[raw_price] * step_offset) if side == "Buy" \
+                          else raw_price - (seen_prices[raw_price] * step_offset)
             tp_grid[idx]["tp_price"] = exchange._round_price(adjusted, tick_size)
         else:
             seen_prices[raw_price] = 0
 
+    # ── Sort: ascending for LONG (nearest first), descending for SHORT ────────
     tp_grid.sort(key=lambda x: x["tp_price"], reverse=(side == "Sell"))
 
     print(f"🔄 Deploying {len(tp_grid)} recalibrated TP order(s) "
@@ -572,9 +641,9 @@ def execute_strategy():
           f"Margin: ${round(margin, 2)} | Unrealized PnL: {round(pnl_pct, 2)}%")
 
     # ── Instrument filters ────────────────────────────────────────────────────
-    filters  = exchange.get_instrument_info(symbol)
-    min_qty  = filters["min_qty"]
-    qty_step = filters["qty_step"]
+    filters   = exchange.get_instrument_info(symbol)
+    min_qty   = filters["min_qty"]
+    qty_step  = filters["qty_step"]
     tick_size = filters["tick_size"]
 
     # ── Open orders ───────────────────────────────────────────────────────────
@@ -595,9 +664,9 @@ def execute_strategy():
         print(f"❌ Cannot fetch candles: {e}. Aborting to protect position.")
         return
 
-    closes_15 = [c["close"] for c in c15]
-    atr_15m   = indicators.calc_atr(c15)
-    rsi_15m   = indicators.calc_rsi(closes_15)
+    closes_15   = [c["close"] for c in c15]
+    atr_15m     = indicators.calc_atr(c15)
+    rsi_15m     = indicators.calc_rsi(closes_15)
     highs, lows = indicators.swing_levels(c15)
 
     try:
@@ -618,8 +687,8 @@ def execute_strategy():
     if unit_qty < min_qty:
         unit_qty = min_qty
 
-    total_active_qty    = exchange._round_qty(size, qty_step)
-    active_units_count  = max(1, math.floor(total_active_qty / unit_qty))
+    total_active_qty   = exchange._round_qty(size, qty_step)
+    active_units_count = max(1, math.floor(total_active_qty / unit_qty))
 
     print(f"   Unit sizing: ${order_size_usd} margin × {original_leverage}x = "
           f"${base_position_size_usd:.2f} → unit_qty={unit_qty} | Active layers: {active_units_count}")
@@ -635,19 +704,21 @@ def execute_strategy():
                "ema20_1h": "N/A", "ema50_1h": "N/A", "ema20_4h": "N/A", "ema50_4h": "N/A"}
 
     # ── Consult Gemini grid engine ────────────────────────────────────────────
-    decision = consult_gemini_grid(
+    decision  = consult_gemini_grid(
         symbol, side, total_active_qty, unit_qty, active_units_count,
         entry_price, mark_price, original_leverage, unrealized_pnl, pnl_pct,
         open_dca_orders, atr_15m, rsi_15m, highs, lows, bid_ratio,
         balance_info, order_size_usd, btc,
     )
     action    = decision.get("action", "HOLD")
-    dca_tiers = decision.get("dca_tiers", [])
+    dca_zones = decision.get("dca_zones", [])
+    tp_zones  = decision.get("tp_zones", [])
     reason    = decision.get("reason", "No structural adjustments required.")
 
     print(f"\n🧠 RISK SENTINEL VERDICT: [{action}]")
     print(f"   Reason: {reason}")
-    print(f"   Proposed Safety Tiers: {len(dca_tiers)} levels.")
+    print(f"   DCA zone anchors: {dca_zones}")
+    print(f"   TP zone anchors:  {tp_zones}")
 
     # ── Execute risk actions ──────────────────────────────────────────────────
     if action == "CRITICAL_EXIT":
@@ -656,22 +727,19 @@ def execute_strategy():
 
     elif action == "REPLACE_GRID":
         open_dca_orders = execute_replace_grid(
-            symbol, side, position_idx, open_dca_orders, dca_tiers,
+            symbol, side, position_idx, open_dca_orders, dca_zones, tp_zones,
             order_size_usd, original_leverage, mark_price, atr_15m,
             min_qty, qty_step, tick_size,
         )
 
     # ── Hourly TP recalibration ───────────────────────────────────────────────
-    # Fires only when BOTH conditions are met:
-    #   1. At least TP_RECALIBRATE_INTERVAL seconds have passed since last TP run
-    #   2. Position is at least TP_MIN_UNITS × margin size (i.e. ≥1 DCA has filled)
     now_ts                = time.time()
     elapsed_since_tp      = now_ts - pm_state.get("last_tp_run", 0)
     position_notional_usd = total_active_qty * mark_price
     min_notional_for_tp   = TP_MIN_UNITS * order_size_usd * original_leverage
 
-    tp_due        = elapsed_since_tp >= TP_RECALIBRATE_INTERVAL
-    tp_size_ok    = position_notional_usd >= min_notional_for_tp
+    tp_due     = elapsed_since_tp >= TP_RECALIBRATE_INTERVAL
+    tp_size_ok = position_notional_usd >= min_notional_for_tp
 
     if tp_due and tp_size_ok:
         manage_tp_orders(
