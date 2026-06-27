@@ -50,8 +50,19 @@ CYCLE_STOP_PCT  = 5.0    # Exit the entire position via market order if wallet e
                          # Measured on total account size, not position size.
 
 # ── DCA rescue grid ───────────────────────────────────────────────────────────
-MAX_DCA_TIERS   = 3      # Maximum rescue DCA tiers to deploy below/above entry.
-MAX_DCA_BUDGET  = 25.0   # Hard cap on total USD allocated to DCA tiers this cycle.
+MAX_DCA_TIERS      = 3      # Maximum rescue DCA tiers to deploy below/above entry.
+MAX_DCA_BUDGET_PCT = 15.0   # Hard cap on total margin deployed to DCA tiers as % of
+                             # wallet balance.  e.g. 15.0 = up to 15% of your account.
+                             # Measured in margin (unleveraged) value, same units as
+                             # ORDER_SIZE_PCT.  Recomputed fresh each PM cycle from
+                             # current equity so it scales with account growth/drawdown.
+
+# ── Duration tier upgrade threshold ───────────────────────────────────────────
+TIER_UPGRADE_THRESHOLD = 1.5  # A longer-duration tier must offer this multiple of
+                               # ROM-per-minute vs the shorter one to be chosen.
+                               # 1.5 = swing trade must return 50% more ROM/min than
+                               # a scalp to displace it.  Raise to stay closer to
+                               # pure scalping; lower to allow more swing entries.
 
 # ── Order settings ────────────────────────────────────────────────────────────
 TP_ORDER_TYPE   = "Limit"   # "Limit" (passive, no slippage) or "Market" (immediate fill)

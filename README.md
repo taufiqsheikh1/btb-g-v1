@@ -22,7 +22,7 @@ The bot is designed for a **$100 account** with `ORDER_SIZE_PCT = 0.25`. This me
 
 This is intentionally tiny. Here's why it matters:
 
-- **DCA rescue affordability.** With `MAX_DCA_BUDGET = $25`, the rescue grid has 100× the initial margin to work with. A $0.25 entry can be rescued by up to 3 DCA tiers before hitting the budget cap.
+- **DCA rescue affordability.** With `MAX_DCA_BUDGET_PCT = 15`, the rescue grid can deploy up to 15% of the wallet balance across rescue tiers. On a $100 account that's $15 — 60× the initial margin — and it scales automatically as the account grows or shrinks.
 - **Cycle stop room.** With a 10% cycle stop (`CYCLE_STOP_PCT = 10.0`), the account can absorb a $10 adverse swing before the emergency exit fires. That's 40× the initial margin — a very wide buffer relative to the position size.
 - **Compounding stays intact.** Because each loss is so small in absolute terms, a bad cycle doesn't materially impair the account's ability to run the next cycle at the same capacity.
 
@@ -32,22 +32,44 @@ BTC's minimum order quantity on Bybit exceeds the notional value of a $0.25 marg
 
 ---
 
-## Leverage: dynamic, return-targeted
+## Leverage: duration-tiered, return-targeted
 
-Leverage is not fixed. It is solved per trade to hit `ROM_TARGET_PCT` (set in `config.py`, default 35%, pick a value in the 30–40% band) based on the actual anticipated price move to the safe TP.
+Leverage is not fixed. The selector classifies each trade into one of three duration tiers based on how far the safe TP is from entry (measured in ATR units), then solves leverage to hit that tier's ROM target on the anticipated move.
+
+### Duration tiers
+
+| Tier | ATR range | ROM target | Min ROM | Est. duration | Priority |
+|------|-----------|-----------|---------|--------------|----------|
+| **scalp** | 0.5 – 1.5 ATR | 25% | 15% | ~15 min | Preferred |
+| **short** | 1.5 – 3.0 ATR | 35% | 20% | ~1 hour | Fallback |
+| **swing** | 3.0+ ATR | 50% | 30% | ~4 hours | Last resort |
+
+The bot always prefers the shortest viable tier. The scalp tier is the default. A longer tier is only chosen if its **ROM-per-minute** (achieved ROM ÷ estimated duration) beats the shorter tier's by at least `TIER_UPGRADE_THRESHOLD` (default 1.5×). This means a swing trade must deliver 50% more return per minute than the scalp to displace it.
 
 ```
-leverage = ROM_TARGET_PCT / (move_pct × 100)
+leverage = floor(tier_rom_target / (move_pct × 100))
+rom_per_min = achieved_rom / tier_est_minutes
 ```
 
-**Example:** If the safe TP is 1.2% from entry and `ROM_TARGET_PCT = 35`:
+**Example (scalp):** Safe TP is 0.9% from entry (1.0 ATR), scalp tier selected:
 ```
-leverage = 35 / 1.2 ≈ 29× → floored to 29×
+leverage = floor(25 / 0.9) = 27×   →   achieved ROM = 0.9 × 27 × 100 = 24.3%
+rom_per_min = 24.3 / 15 = 1.62
 ```
 
-This means leverage rises when the TP is close (small move needs more leverage to be worth it) and falls when the TP is far (large move is already profitable at lower leverage). It scales naturally to the opportunity, not to an arbitrary fixed multiplier.
+**Example (short):** Safe TP is 2.0% from entry (2.0 ATR), only short tier qualifies:
+```
+leverage = floor(35 / 2.0) = 17×   →   achieved ROM = 2.0 × 17 × 100 = 34%
+rom_per_min = 34 / 60 = 0.57
+```
 
-Leverage is always floored (never rounded up) and clamped to the symbol's max leverage. If clamping pushes the achieved RoM below `MIN_ROM_PCT`, the trade is skipped — `ROM_TARGET_PCT` should always sit above `MIN_ROM_PCT` so this only happens when the symbol's max leverage genuinely can't reach the floor. If the resulting order value is still below Bybit's $5.1 minimum notional even at the clamped leverage, margin (not leverage) is raised just enough to clear it — leverage stays anchored to the RoM target.
+If no tier matches (move too small for even the scalp minimum, or achieved ROM below the tier's floor), the selector falls back to the global `ROM_TARGET_PCT` setting.
+
+`TIER_UPGRADE_THRESHOLD` is configurable: raise it toward 2.0+ to stay in scalp mode more aggressively; lower it toward 1.2 to allow more swing entries when they offer meaningfully better time-adjusted returns.
+
+The chosen tier name, estimated duration, and ROM-per-minute are written to `decision.json` for every trade so you can audit which tier was selected and why.
+
+Leverage is always floored (never rounded up) and clamped to the symbol's max leverage. If the achieved ROM at max leverage is below the tier's `min_rom`, the trade is skipped. If the order value is below Bybit's $5.1 minimum notional, margin (not leverage) is raised just enough to clear it.
 
 ### Leverage and liquidation on cross margin
 
@@ -89,7 +111,7 @@ The rescue grid averages down the cost basis so that when price recovers even pa
 
 Key parameters:
 - `MAX_DCA_TIERS = 3` — maximum rescue tiers
-- `MAX_DCA_BUDGET = $25` — hard dollar cap across all DCA tiers
+- `MAX_DCA_BUDGET_PCT = 15` — hard cap as % of current wallet balance (recomputed each PM cycle, measured in margin value without leverage)
 - Tiers are anchored to swing levels; ATR multiples used as fallback
 - Minimum 0.5× ATR spacing from mark; minimum 0.4× ATR between tiers
 
@@ -127,7 +149,7 @@ How to measure this: track `cycle_log.csv`. If the majority of outcomes are `TP_
 
 ## How the strategy works — step by step
 
-**Opening a trade:** Every 5 minutes the bot scans all USDT perpetual pairs, scores them through a 4-gate pipeline, and picks the top candidate (blacklisted pairs excluded). The selector then runs five entry-quality gates (candle body, VWAP proximity, RSI extreme, required volume spike, structural proximity) — any failure skips the trade before TP or leverage are even calculated. If it passes, it enters a small leveraged position sized to hit `ROM_TARGET_PCT` on the expected move. A take-profit order is placed at the nearest structural level, pulled back 15% toward entry for safety. If the expected return after that pullback is less than `MIN_ROM_PCT` (20%) even at max leverage, or confidence is below threshold, the trade is skipped.
+**Opening a trade:** Every 5 minutes the bot scans all USDT perpetual pairs, scores them through a 4-gate pipeline, and picks the top candidate (blacklisted pairs excluded). The selector then runs five entry-quality gates (candle body, VWAP proximity, RSI extreme, required volume spike, structural proximity) — any failure skips the trade before TP or leverage are even calculated. If it passes, the safe TP is calculated, the move is classified into a duration tier (scalp / short / swing) based on ATR distance, and leverage is solved to hit that tier's ROM target. The scalp tier is always preferred; a longer tier only wins if it delivers significantly better ROM per minute. If the expected return falls below the tier's minimum ROM, or confidence is below threshold, the trade is skipped.
 
 **When the trade goes right:** Price reaches the safe TP. The order fills automatically. Cycle ends cleanly. The bot waits for the next screener cycle.
 
@@ -222,8 +244,10 @@ ORDER_SIZE_PCT   = 0.25    # Margin per trade as % of wallet (0.25 = $0.25 on $1
 MIN_ROM_PCT      = 20.0    # Minimum return-on-margin % after TP pullback to enter
 TP_PULLBACK_PCT  = 15.0    # Pull TP this % closer to entry before checking MIN_ROM_PCT
 
-# Dynamic leverage target — pick a value in the 30-40% band, above MIN_ROM_PCT
-ROM_TARGET_PCT   = 35.0    # Leverage is solved per trade to hit this RoM on the safe TP
+# Duration tier selection
+# ROM targets, min ROMs, and ATR ranges are defined in DURATION_TIERS inside selector.py.
+# This threshold controls how much better (in ROM/min) a longer tier must be to displace scalp.
+TIER_UPGRADE_THRESHOLD = 1.5   # 1.5 = longer tier needs 50% more ROM/min to win
 
 # Pair blacklist — never selected as a candidate, still used for regime analysis
 BLACKLISTED_PAIRS = ["BTCUSDT"]
@@ -236,8 +260,8 @@ SKIP_CHOPPY_REGIME = False # True = skip the cycle entirely in CHOPPY BTC regime
 CYCLE_STOP_PCT   = 10.0    # Exit everything if equity drops this % from cycle start
 
 # DCA rescue grid
-MAX_DCA_TIERS    = 3       # Max rescue tiers
-MAX_DCA_BUDGET   = 25.0    # Max total USD across all DCA tiers
+MAX_DCA_TIERS      = 3     # Max rescue tiers
+MAX_DCA_BUDGET_PCT = 15.0  # Max total margin deployed to DCA tiers as % of wallet balance
 
 # Order settings
 TP_ORDER_TYPE    = "Limit" # "Limit" or "Market"
@@ -357,21 +381,17 @@ Example: entry=1000, raw TP=1020, pullback=15%
   safe TP = 1020 - 3 = 1017
 ```
 
-**Dynamic leverage:** Solved to hit `ROM_TARGET_PCT` on the safe-TP move, floored (never rounded up) and clamped to the symbol's max leverage:
+**Duration tier selection + leverage:** After the safe TP is set, the selector classifies the trade into the shortest viable duration tier based on how many ATRs the safe-TP move covers, then solves leverage to hit that tier's ROM target. A longer tier only displaces a shorter one if its ROM-per-minute is at least `TIER_UPGRADE_THRESHOLD`× better. If no tier matches, the selector falls back to the global `ROM_TARGET_PCT`.
 
 ```
-leverage = floor(ROM_TARGET_PCT / (move_pct × 100))
-leverage = clamp(leverage, 1, symbol_max_leverage)
+leverage = floor(tier_rom_target / (move_pct × 100))
 ```
-
-If the order value at that leverage is still below Bybit's $5.1 minimum notional, margin is raised just enough to clear it (leverage itself stays anchored to the RoM target, not bumped to fix sizing).
 
 **Profitability gate:**
 ```
-rom_pct = move_pct × leverage × 100   # leverage already solved above
-if rom_pct < MIN_ROM_PCT → SKIP
+rom_pct = move_pct × leverage × 100
+if rom_pct < tier_min_rom → SKIP
 ```
-This only fires when the symbol's max leverage isn't enough to reach `MIN_ROM_PCT` even after clamping — in normal conditions `ROM_TARGET_PCT` (sitting above `MIN_ROM_PCT`) is achieved directly.
 
 **Confidence score (0–100):**
 
@@ -426,12 +446,13 @@ if drop_pct >= CYCLE_STOP_PCT:
 - HOLD otherwise
 
 **When replacing:**
-1. Cancel all existing DCA orders
-2. Find zone anchors from `swing_levels()` — lows below mark for LONG, highs above for SHORT
-3. Fill remaining tiers with ATR multiples if fewer swing levels than `MAX_DCA_TIERS`
-4. Enforce minimum spacing between tiers and minimum distance from mark
-5. For each DCA price, find nearest structural exit with ≥ `0.3× ATR` profit floor
-6. Place each tier with its paired TP
+1. Compute DCA budget: `current_equity × MAX_DCA_BUDGET_PCT / 100` (recomputed fresh each cycle)
+2. Cancel all existing DCA orders
+3. Find zone anchors from `swing_levels()` — lows below mark for LONG, highs above for SHORT
+4. Fill remaining tiers with ATR multiples if fewer swing levels than `MAX_DCA_TIERS`
+5. Enforce minimum spacing between tiers and minimum distance from mark
+6. For each DCA price, find nearest structural exit with ≥ `0.3× ATR` profit floor
+7. Place each tier with its paired TP, stopping when the next tier would exceed the computed budget
 
 ### Hourly TP recalibration
 
@@ -444,7 +465,7 @@ Fires when ≥ 60 minutes since last run AND position notional ≥ 2 units. Repl
 | File | Written by | Read by | Contents |
 |---|---|---|---|
 | `screener_output.json` | screener | selector | Top 5 coins with full indicator snapshot, including raw candles — reused by the selector instead of being re-fetched |
-| `decision.json` | selector | order, pm | Trade decision: symbol, direction, entry, safe TP, raw TP, RoM, confidence, verdict, instrument info (reused by order.py) |
+| `decision.json` | selector | order, pm | Trade decision: symbol, direction, entry, safe TP, raw TP, RoM, confidence, verdict, duration tier, ROM-per-minute, instrument info (reused by order.py) |
 | `last_order.json` | order | pm | Order receipt + `cycle_start_balance` |
 | `gate_skip_log.csv` | screener | — | Every coin rejected at each gate |
 | `pm_history.csv` | pm | — | Every PM action: DCA placements, TP recals, exits |

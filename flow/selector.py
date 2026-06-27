@@ -58,6 +58,51 @@ MIN_VOL_SPIKE         = 1.3    # Hard floor -- below this, volume doesn't confir
 VWAP_PROXIMITY_ATR    = 0.5    # Entry must be within this many ATRs of VWAP
 STRUCT_PROXIMITY_ATR  = 0.4    # Entry must be within this many ATRs of a swing level
 
+# ── DURATION TIERS ─────────────────────────────────────────────────────────────
+# Each tier defines the expected trade duration and the ROM target that makes
+# it worthwhile for that duration.  The selector scores every viable tier and
+# picks the shortest one unless a longer tier's time-adjusted return is
+# significantly better (TIER_UPGRADE_THRESHOLD).
+#
+#  name          : display label
+#  rom_target    : desired ROM% for this tier (overrides ROM_TARGET_PCT if chosen)
+#  min_rom       : minimum acceptable ROM% (overrides MIN_ROM_PCT if chosen)
+#  atr_move_min  : safe-TP must be at least this many ATRs from entry to qualify
+#  atr_move_max  : safe-TP must be at most this many ATRs from entry to qualify
+#                  (None = no upper bound — swing tier has no ceiling)
+#  est_minutes   : typical duration used to compute ROM-per-minute score
+#
+DURATION_TIERS = [
+    {
+        "name":        "scalp",
+        "rom_target":  25.0,   # Lower ROM is fine — it arrives fast
+        "min_rom":     15.0,
+        "atr_move_min": 0.5,   # < ~0.5 ATR moves are noise, not scalps
+        "atr_move_max": 1.5,   # Scalp lives within 1.5 ATRs
+        "est_minutes":  15,    # One 15m candle
+    },
+    {
+        "name":        "short",
+        "rom_target":  35.0,
+        "min_rom":     20.0,
+        "atr_move_min": 1.5,
+        "atr_move_max": 3.0,
+        "est_minutes":  60,    # ~1 hour
+    },
+    {
+        "name":        "swing",
+        "rom_target":  50.0,
+        "min_rom":     30.0,
+        "atr_move_min": 3.0,
+        "atr_move_max": None,  # No ceiling
+        "est_minutes":  240,   # ~4 hours
+    },
+]
+
+# How much better (in ROM-per-minute) a longer tier must be to displace a
+# shorter one.  1.5 = longer tier must deliver 50% more ROM per minute.
+TIER_UPGRADE_THRESHOLD = 1.5
+
 # Read from config with safe fallbacks
 TP_PULLBACK_PCT     = float(getattr(config, "TP_PULLBACK_PCT",     15.0))
 MIN_ROM_PCT         = float(getattr(config, "MIN_ROM_PCT",         20.0))
@@ -353,6 +398,100 @@ def resolve_margin_override(leverage, order_size_usd, wallet_balance):
     return new_margin, True
 
 
+# ── DURATION TIER SELECTION ────────────────────────────────────────────────────
+
+def classify_duration_tier(move_pct, atr, entry, snap, max_leverage, order_size_usd):
+    """
+    Determine the best duration tier for this trade opportunity.
+
+    Approach:
+      1. For each tier, check whether the safe-TP ATR distance falls inside its
+         range.  A move can straddle tiers (e.g. 1.6 ATRs qualifies for both
+         'short' and, marginally, 'scalp') so we collect *all* tiers that fit.
+      2. Compute leverage and achieved ROM for each qualifying tier using that
+         tier's rom_target.
+      3. Filter out tiers whose achieved ROM is below their min_rom, or where
+         leverage would need to exceed max_leverage to reach min_rom.
+      4. Score each viable tier: ROM-per-minute = achieved_rom / est_minutes.
+      5. Start with the shortest (scalp) tier.  Only upgrade to the next tier
+         if its ROM-per-minute is >= TIER_UPGRADE_THRESHOLD × current best.
+
+    Returns (chosen_tier, tier_rom_target, leverage, achieved_rom, tier_analysis)
+    where tier_analysis is a list of dicts for logging.
+    """
+    atr_distance = abs(move_pct * entry) / atr if atr > 0 else 0
+
+    analysis = []
+    viable   = []
+
+    for tier in DURATION_TIERS:
+        lo = tier["atr_move_min"]
+        hi = tier["atr_move_max"]
+
+        in_range = atr_distance >= lo and (hi is None or atr_distance < hi)
+
+        if not in_range:
+            analysis.append({**tier, "status": f"out of range ({round(atr_distance,2)} ATRs, window [{lo}, {hi or '∞'}))"}
+            )
+            continue
+
+        # Solve leverage for this tier's ROM target
+        if move_pct <= 0:
+            analysis.append({**tier, "status": "move_pct=0, skipped"})
+            continue
+
+        raw_lev  = tier["rom_target"] / (move_pct * 100)
+        min_lev  = math.ceil(MIN_ORDER_VALUE / order_size_usd) if order_size_usd > 0 else 1
+        lev      = max(raw_lev, min_lev)
+        clamped  = lev > max_leverage
+        lev      = min(lev, max_leverage)
+        lev      = max(int(math.floor(lev)), 1)
+        achieved = round(move_pct * lev * 100, 2)
+
+        rom_per_min = round(achieved / tier["est_minutes"], 4)
+
+        entry_rec = {
+            **tier,
+            "atr_distance":  round(atr_distance, 2),
+            "leverage":      lev,
+            "achieved_rom":  achieved,
+            "rom_per_min":   rom_per_min,
+            "lev_clamped":   clamped,
+        }
+
+        if achieved < tier["min_rom"]:
+            entry_rec["status"] = f"rom {achieved}% below min {tier['min_rom']}%"
+            analysis.append(entry_rec)
+            continue
+
+        entry_rec["status"] = "viable"
+        analysis.append(entry_rec)
+        viable.append(entry_rec)
+
+    if not viable:
+        # No tier fits — fall back to the global ROM_TARGET_PCT settings
+        return None, ROM_TARGET_PCT, None, None, analysis
+
+    # Sort viable tiers shortest-first (already ordered in DURATION_TIERS but
+    # re-sort defensively in case viable subset changed the order).
+    viable.sort(key=lambda t: t["est_minutes"])
+
+    chosen = viable[0]  # Start with scalp preference
+
+    for candidate in viable[1:]:
+        improvement = candidate["rom_per_min"] / chosen["rom_per_min"] if chosen["rom_per_min"] > 0 else 0
+        if improvement >= TIER_UPGRADE_THRESHOLD:
+            print(f"    ↑ Upgrading {chosen['name']} → {candidate['name']} "
+                  f"({round(improvement,2)}× ROM/min improvement, "
+                  f"threshold {TIER_UPGRADE_THRESHOLD}×)")
+            chosen = candidate
+        else:
+            print(f"    ✋ Keeping {chosen['name']} over {candidate['name']} "
+                  f"({round(improvement,2)}× ROM/min, need {TIER_UPGRADE_THRESHOLD}×)")
+
+    return chosen, chosen["rom_target"], chosen["leverage"], chosen["achieved_rom"], analysis
+
+
 # ── MAIN ───────────────────────────────────────────────────────────────────────
 
 def run():
@@ -453,30 +592,56 @@ def run():
     order_size_usd = round(wallet_balance * size_pct / 100, 4)
     print(f"\n💰  Wallet: ${wallet_balance}  |  Margin: ${order_size_usd} ({size_pct}%)")
 
-    # ── Instrument info (single call — carried into decision.json so ───────────────
-    # order.py does not need to fetch it again) ─────────────────────────────────────
+    # ── Duration tier selection + leverage ────────────────────────────────────────
     instrument_info = exchange.get_instrument_info(symbol)
     max_leverage    = instrument_info["max_leverage"]
 
-    # ── Dynamic, return-targeted leverage ──────────────────────────────────────────
-    leverage, rom_pct, clamped_low, clamped_high = resolve_leverage(
-        move_pct, max_leverage, order_size_usd
-    )
+    print(f"\n⏱️   Duration tier analysis (move = {round(move_pct*100,4)}%, "
+          f"ATR dist = {round(abs(move_pct * entry) / atr, 2) if atr else '?'}×):")
+
+    chosen_tier, tier_rom_target, tier_leverage, tier_rom, tier_analysis = \
+        classify_duration_tier(move_pct, atr, entry, snap, max_leverage, order_size_usd)
+
+    for t in tier_analysis:
+        icon = "✅" if t.get("status") == "viable" else "⬜"
+        print(f"    {icon}  [{t['name']:6s}]  ATR range [{t['atr_move_min']}, "
+              f"{t['atr_move_max'] or '∞'}]  "
+              f"ROM/min={t.get('rom_per_min','—')}  status={t['status']}")
+
+    if chosen_tier is not None:
+        # Use tier-specific leverage and ROM already computed
+        leverage     = tier_leverage
+        rom_pct      = tier_rom
+        clamped_high = chosen_tier.get("lev_clamped", False)
+        rom_target   = tier_rom_target
+        print(f"\n    ✅  Chosen tier : {chosen_tier['name'].upper()}  "
+              f"| leverage={leverage}x  ROM={rom_pct}%  "
+              f"(target {tier_rom_target}%)")
+    else:
+        # Fallback: no tier matched — use global ROM_TARGET_PCT
+        print(f"\n    ⚠️  No tier matched — falling back to global ROM_TARGET_PCT={ROM_TARGET_PCT}%")
+        leverage, rom_pct, clamped_low, clamped_high = resolve_leverage(
+            move_pct, max_leverage, order_size_usd
+        )
+        rom_target = ROM_TARGET_PCT
+
     if clamped_high:
         print(f"    ⚠️  Target leverage exceeds {symbol} max ({max_leverage}x) -- clamped.")
 
     order_size_usd, overridden = resolve_margin_override(leverage, order_size_usd, wallet_balance)
     order_value = round(leverage * order_size_usd, 2)
 
-    print(f"🧮  Leverage: {leverage}x  (target RoM {ROM_TARGET_PCT}%)  |  "
+    print(f"🧮  Leverage: {leverage}x  (target RoM {rom_target}%)  |  "
           f"Move: {round(move_pct*100,4)}%  |  Achieved RoM: {rom_pct}%  |  "
           f"Order value: ${order_value}" + ("  (margin overridden)" if overridden else ""))
 
     # ── Profitability gate ─────────────────────────────────────────────────────────
-    if rom_pct < MIN_ROM_PCT:
+    effective_min_rom = chosen_tier["min_rom"] if chosen_tier else MIN_ROM_PCT
+    if rom_pct < effective_min_rom:
         reason = (
             f"RoM {rom_pct}% at max available leverage ({leverage}x) is below "
-            f"minimum {MIN_ROM_PCT}%. Not worth the risk."
+            f"minimum {effective_min_rom}% (tier: {chosen_tier['name'] if chosen_tier else 'fallback'}). "
+            f"Not worth the risk."
         )
         print(f"\n⛔  {reason}")
         _write_skip(symbol, direction, entry, safe_tp, leverage, rom_pct, reason)
@@ -508,7 +673,7 @@ def run():
         "tp_pullback_pct":    TP_PULLBACK_PCT,
         "sl":                 0.0,
         "leverage":           leverage,
-        "rom_target_pct":     ROM_TARGET_PCT,
+        "rom_target_pct":     rom_target,
         "leverage_clamped":   clamped_high,
         "margin_size_usd":    order_size_usd,
         "margin_overridden":  overridden,
@@ -523,6 +688,10 @@ def run():
         "screener_score":     best["score"],
         "selection_method":   "algo",
         "verdict":            "TRADE",
+        # Duration tier
+        "duration_tier":      chosen_tier["name"] if chosen_tier else "fallback",
+        "tier_est_minutes":   chosen_tier["est_minutes"] if chosen_tier else None,
+        "rom_per_min":        chosen_tier.get("rom_per_min") if chosen_tier else None,
         # Carried forward so order.py / pm.py don't re-fetch what we already have
         "instrument_info":    instrument_info,
         "atr_15m":            atr,
@@ -542,9 +711,12 @@ def run():
     print(f"  Entry      : {entry}")
     print(f"  Raw TP     : {raw_tp}  ({tp_src})")
     print(f"  Safe TP    : {safe_tp}  ({TP_PULLBACK_PCT}% pullback applied)")
-    print(f"  Leverage   : {leverage}x  (target RoM {ROM_TARGET_PCT}%)"
+    print(f"  Tier       : {chosen_tier['name'].upper() if chosen_tier else 'FALLBACK'}  "
+          f"(~{chosen_tier['est_minutes'] if chosen_tier else '?'} min)")
+    print(f"  Leverage   : {leverage}x  (target RoM {rom_target}%)"
           + ("  (margin overridden)" if overridden else ""))
-    print(f"  RoM        : {rom_pct}%  (gate: >={MIN_ROM_PCT}%)")
+    print(f"  RoM        : {rom_pct}%  (gate: >={effective_min_rom}%)")
+    print(f"  ROM/min    : {chosen_tier.get('rom_per_min') if chosen_tier else '—'}")
     print(f"  Est RR     : {est_rr}x")
     print(f"  Confidence : {confidence}/100  (threshold: {min_conf})")
     if counter_regime:

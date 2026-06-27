@@ -41,9 +41,9 @@ from paths import LAST_ORDER, DECISION, PM_HISTORY, PM_STATE, CYCLE_LOG
 
 # ── CONFIGURATION ─────────────────────────────────────────────────────────────
 
-MAX_DCA_TIERS        = int(getattr(config, "MAX_DCA_TIERS",   3))
-MAX_DCA_BUDGET       = float(getattr(config, "MAX_DCA_BUDGET", 25.0))
-CYCLE_STOP_PCT       = float(getattr(config, "CYCLE_STOP_PCT", 5.0))
+MAX_DCA_TIERS        = int(getattr(config, "MAX_DCA_TIERS",      3))
+MAX_DCA_BUDGET_PCT   = float(getattr(config, "MAX_DCA_BUDGET_PCT", 15.0))  # % of wallet balance
+CYCLE_STOP_PCT       = float(getattr(config, "CYCLE_STOP_PCT",     5.0))
 
 DCA_MIN_DISTANCE_ATR = 0.5   # Min ATR gap between mark and first DCA tier
 DCA_TIER_SPACING_ATR = 0.4   # Min ATR gap between consecutive DCA tiers
@@ -253,7 +253,8 @@ def _tp_zones_from_structure(dca_prices, side, atr, highs, lows):
 
 def _replace_grid(symbol, side, position_idx, open_dca_orders,
                   mark, atr, highs, lows,
-                  order_size_usd, leverage, min_qty, qty_step, tick_size):
+                  order_size_usd, leverage, min_qty, qty_step, tick_size,
+                  dca_budget):
     """Cancel existing DCA orders and deploy fresh tiers from structural zones."""
     print("🔄  Replacing DCA rescue grid …")
 
@@ -271,8 +272,8 @@ def _replace_grid(symbol, side, position_idx, open_dca_orders,
     total_deployed  = 0.0
 
     for i, zone in enumerate(dca_zone_anchors):
-        if total_deployed + order_size_usd > MAX_DCA_BUDGET:
-            print(f"    ⛔  Budget cap ${MAX_DCA_BUDGET} reached at tier {i+1}.")
+        if total_deployed + order_size_usd > dca_budget:
+            print(f"    ⛔  DCA budget cap ${round(dca_budget,2)} reached at tier {i+1}.")
             break
 
         dca_price = _build_dca_price(zone, side, mark, atr, deployed_prices, tick_size)
@@ -565,10 +566,13 @@ def execute_strategy():
             "no open DCA orders"
         )
         print(f"    → REPLACE_GRID ({reason})")
+        dca_budget = round(current_equity * MAX_DCA_BUDGET_PCT / 100, 2)
+        print(f"    DCA budget: ${dca_budget} ({MAX_DCA_BUDGET_PCT}% of ${current_equity})")
         _replace_grid(
             symbol, side, position_idx, open_dca_orders,
             mark_price, atr, highs, lows,
             order_size_usd, leverage, min_qty, qty_step, tick_size,
+            dca_budget,
         )
         state["last_grid_price"] = mark_price
         state["grid_placed_at"]  = time.time()
