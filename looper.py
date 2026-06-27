@@ -18,13 +18,14 @@ import time
 import traceback
 from datetime import datetime, timezone
 
-from core import exchange, screener
+from core import exchange, screener, risk_score
 from flow import selector, order, pm
 
 # ── Timing ────────────────────────────────────────────────────────────────────
 CHECK_INTERVAL_S = 5 * 60    # How often to check position / run pipeline
 PM_INTERVAL_S    = 15 * 60   # Minimum gap between PM runs
 PM_TOLERANCE_S   = 30        # Fire PM early if due within this window
+RISK_JUMP_THRESHOLD = 0.30   # Trigger early PM if reversal risk jumps this much
 
 
 def now_str():
@@ -109,6 +110,7 @@ def run():
     print(f"{'═'*52}\n")
 
     last_pm_run = 0.0
+    last_reversal_risk = 0.0
 
     while True:
         tick_start = time.time()
@@ -122,17 +124,37 @@ def run():
             if has_position:
                 pm_elapsed = tick_start - last_pm_run
                 pm_due     = pm_elapsed >= (PM_INTERVAL_S - PM_TOLERANCE_S)
-                print(f"  📊  Position open | PM elapsed: {int(pm_elapsed)}s "
-                      f"(due at {PM_INTERVAL_S}s) → {'RUN' if pm_due else 'WAIT'}")
 
-                if pm_due:
-                    pm.execute_strategy()
+                # ── Reversal risk check (every tick while position open) ──────
+                reversal_risk, risk_signals, pos_summary = risk_score.fetch_and_compute_risk()
+                if reversal_risk is not None:
+                    risk_jumped = (reversal_risk - last_reversal_risk) >= RISK_JUMP_THRESHOLD
+                    print(f"  📊  Position open | reversal risk: {reversal_risk:.2f} "
+                          f"(prev: {last_reversal_risk:.2f})"
+                          + (" ⚠️  JUMPED" if risk_jumped else ""))
+                    last_reversal_risk = reversal_risk
+                else:
+                    risk_jumped = False
+                    print(f"  📊  Position open | reversal risk: N/A")
+
+                trigger_early = risk_jumped and not pm_due
+                if trigger_early:
+                    print(f"  ⚠️  Reversal risk jumped — triggering PM early")
+                elif pm_due:
+                    print(f"  → PM due (elapsed {int(pm_elapsed)}s ≥ {PM_INTERVAL_S}s)")
+
+                if pm_due or trigger_early:
+                    pm.execute_strategy(
+                        reversal_risk=reversal_risk or 0.0,
+                        risk_signals=risk_signals,
+                    )
                     last_pm_run = time.time()
                 else:
                     remaining = PM_INTERVAL_S - int(pm_elapsed)
                     print(f"  ⏸️   PM not due yet — {remaining}s remaining.")
             else:
                 print(f"  🟢  No active position.")
+                last_reversal_risk = 0.0  # Reset when position closes
                 run_pipeline()
 
         except KeyboardInterrupt:

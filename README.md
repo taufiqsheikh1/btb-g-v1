@@ -1,6 +1,6 @@
 # BTB-G v2 — Autonomous Algo Scalping Bot
 
-BTB-G v2 is a fully autonomous cryptocurrency scalping bot for Bybit Linear Perpetual markets. All trading decisions — coin selection, direction, entry, take-profit, DCA rescue grid management, and emergency exit — are made by deterministic Python logic with zero AI calls during trading.
+BTB-G v2 is a fully autonomous cryptocurrency scalping bot for Bybit Linear Perpetual markets. All trading decisions — coin selection, direction, entry, take-profit, DCA rescue grid management, dynamic risk scaling, and emergency exit — are made by deterministic Python logic with zero AI calls during trading.
 
 ---
 
@@ -117,6 +117,28 @@ Key parameters:
 
 **The rescue grid is designed to be used rarely. When it fires frequently, it means entry quality has degraded — the screener thresholds or confidence floor should be reviewed.**
 
+### Layer 2.5 — Reversal risk scaling (continuous adaptation)
+
+Every 5 minutes while a position is open, `core/risk_score.py` computes a **reversal risk score** (0.0–1.0) from four signals:
+
+| Signal | Weight | What it detects |
+|--------|--------|----------------|
+| Structure break | 0.40 | Price closed and held beyond the nearest swing level |
+| Volume confirmation | 0.25 | Elevated volume (≥1.3×) on the adverse move |
+| Momentum alignment | 0.20 | RSI confirms the adverse direction (no divergence) |
+| Regime flip | 0.15 | BTC regime flipped against the trade direction since entry |
+
+This score feeds into `pm.py` to dynamically scale two things:
+
+- **DCA tier spacing** — contracts from normal toward a `0.15×` minimum as risk rises. At high risk, tiers are placed closer to the mark price and closer together, giving the adverse move less room.
+- **TP pullback** — DCA take-profits are pulled back from their structural level toward the DCA entry price (up to 40% of the distance). At high risk, TPs fill on smaller bounces, exiting faster.
+
+If the reversal risk **jumps by ≥0.30** between consecutive 5-minute ticks, the PM runs immediately (out of cycle) rather than waiting for its normal 15-minute cadence. This catches sharp reversals before the next scheduled PM run.
+
+The risk score is computed from data the bot already fetches (candles, indicators, BTC regime) — no additional API calls beyond a lightweight single-timeframe BTC regime check. The score and its sub-signals are logged to `pm_history.csv` on every PM action and to `cycle_log.csv` on every cycle end.
+
+**This is not a separate exit mechanism — it reuses the existing grid machinery with dynamic geometry.** At maximum risk, the grid compresses tightly enough that the position is effectively walked to the door by the same DCA/TP code, rather than needing a separate hard-exit path.
+
 ### Layer 3 — Cycle stop guard (last resort)
 
 At the start of every PM cycle, the bot compares current wallet equity against `cycle_start_balance` (snapshotted before the entry order was placed).
@@ -169,6 +191,7 @@ btb-g-v2/
 │   ├── indicators.py     ← Pure TA math: ATR, RSI, ADX, EMA, BB, VWAP, swing levels
 │   ├── analysis.py       ← Builds multi-timeframe indicator snapshot for one symbol
 │   ├── screener.py       ← Ticker pre-filter + 3-gate scoring pipeline
+│   ├── risk_score.py     ← Reversal risk score (0–1) for open positions
 │   └── gemini.py         ← Gemini API client (reserved, not used in trading)
 │
 ├── flow/
@@ -205,9 +228,10 @@ btb-g-v2/
 | `core/indicators.py` | Pure math on price arrays | I/O of any kind |
 | `core/analysis.py` | Fetches candles, returns indicator snapshot | Trading decisions |
 | `core/screener.py` | Ranks coins by signal quality, excludes blacklisted pairs | Order placement |
+| `core/risk_score.py` | Computes reversal risk (structure break, volume, momentum, regime) for open positions | Trading decisions or order placement |
 | `flow/selector.py` | Picks coin, direction, entry, safe TP, leverage; calls exchange only for wallet balance, instrument info, and (CHOPPY-only) orderbook — never re-fetches candles already computed by the screener | Re-fetching data the screener already has |
 | `flow/order.py` | Places the entry order, reuses instrument info from `decision.json` when available | Screening or selection |
-| `flow/pm.py` | Manages open position | Entry decisions |
+| `flow/pm.py` | Manages open position; uses reversal risk to dynamically scale grid spacing and TP pullback | Entry decisions |
 
 ---
 
@@ -300,6 +324,7 @@ python3 -m flow.selector      # Select trade → logs/decision.json
 python3 -m flow.order         # Place entry  → logs/last_order.json
 python3 -m flow.pm            # Run PM once
 python3 -m flow.pnl           # Fetch PnL history
+python3 -m core.risk_score    # Compute reversal risk for open position (test)
 ```
 
 ---
@@ -309,9 +334,13 @@ python3 -m flow.pnl           # Fetch PnL history
 ```
 Every 5 minutes:
   ├── Position open?
-  │     Yes → Has 15 minutes passed since last PM run?
-  │               Yes → Run pm.py
-  │               No  → Wait
+  │     Yes → Compute reversal risk (risk_score.py)
+  │           ├── Risk jumped ≥0.30 since last tick?
+  │           │     Yes → Run pm.py NOW (out-of-cycle)
+  │           │
+  │           └── Has 15 minutes passed since last PM run?
+  │                 Yes → Run pm.py (normal cadence)
+  │                 No  → Wait
   │
   └── No position → Run full pipeline:
         [1/3] screener.py   → find best coin
@@ -425,7 +454,18 @@ Counter-regime trades require confidence ≥ 70 instead of 55.
 
 ## Position management (pm.py)
 
-Runs every 15 minutes while a position is open.
+Runs up to every 15 minutes while a position is open (can be triggered early by a reversal risk jump).
+
+### Dynamic risk scaling (applied every PM cycle)
+
+If `reversal_risk > 0` was computed by the looper, `pm.py` applies:
+
+```
+spacing_multiplier = max(1.0 - reversal_risk, 0.15)
+tp_pullback_ratio  = reversal_risk × 0.40
+```
+
+These scale all DCA and TP geometry — higher risk means tighter spacing and sooner exits.
 
 ### Cycle stop guard (runs first, every PM cycle)
 
@@ -445,18 +485,18 @@ if drop_pct >= CYCLE_STOP_PCT:
 - REPLACE if no DCA orders are open
 - HOLD otherwise
 
-**When replacing:**
+**When replacing (all spacing scaled by `spacing_multiplier`):**
 1. Compute DCA budget: `current_equity × MAX_DCA_BUDGET_PCT / 100` (recomputed fresh each cycle)
 2. Cancel all existing DCA orders
 3. Find zone anchors from `swing_levels()` — lows below mark for LONG, highs above for SHORT
 4. Fill remaining tiers with ATR multiples if fewer swing levels than `MAX_DCA_TIERS`
-5. Enforce minimum spacing between tiers and minimum distance from mark
-6. For each DCA price, find nearest structural exit with ≥ `0.3× ATR` profit floor
+5. Enforce minimum spacing (multiplied by `spacing_multiplier`) between tiers and from mark
+6. For each DCA price, find nearest structural exit (pulled back by `tp_pullback_ratio`)
 7. Place each tier with its paired TP, stopping when the next tier would exceed the computed budget
 
 ### Hourly TP recalibration
 
-Fires when ≥ 60 minutes since last run AND position notional ≥ 2 units. Replaces standalone reduce-only TP orders with fresh structural levels.
+Fires when ≥ 60 minutes since last run AND position notional ≥ 2 units. Replaces standalone reduce-only TP orders with fresh structural levels, with spacing and pullback scaled by the current reversal risk.
 
 ---
 
@@ -468,9 +508,9 @@ Fires when ≥ 60 minutes since last run AND position notional ≥ 2 units. Repl
 | `decision.json` | selector | order, pm | Trade decision: symbol, direction, entry, safe TP, raw TP, RoM, confidence, verdict, duration tier, ROM-per-minute, instrument info (reused by order.py) |
 | `last_order.json` | order | pm | Order receipt + `cycle_start_balance` |
 | `gate_skip_log.csv` | screener | — | Every coin rejected at each gate |
-| `pm_history.csv` | pm | — | Every PM action: DCA placements, TP recals, exits |
+| `pm_history.csv` | pm | — | Every PM action: DCA placements, TP recals, exits + reversal_risk, risk_signals |
 | `pm_state.json` | pm | pm | Persisted state: last grid price, grid age, last TP run |
-| `cycle_log.csv` | pm | dashboard | Per-cycle: start balance, end balance, PnL USD, PnL %, outcome |
+| `cycle_log.csv` | pm | dashboard | Per-cycle: start balance, end balance, PnL USD, PnL %, outcome, reversal_risk, risk_adjusted |
 
 **Key metric to watch:** In `cycle_log.csv`, the ratio of `TP_HIT` to `CYCLE_STOP` outcomes is your primary signal of entry quality. A healthy bot sees `CYCLE_STOP` rarely.
 

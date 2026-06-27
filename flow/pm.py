@@ -53,28 +53,52 @@ GRID_MAX_AGE_S       = 4 * 3600   # Replace grid if older than this (seconds)
 TP_RECALIBRATE_S     = 3600  # Hourly TP recalibration
 TP_MIN_UNITS         = 2     # Skip standalone TP recalibration below this many units
 
+# ── Dynamic risk scaling ─────────────────────────────────────────────
+SPACING_FLOOR          = 0.15   # Min spacing multiplier (never fully zero)
+TP_PULLBACK_RATIO_MAX  = 0.40   # Max fraction of zone→DCA distance to pull TP back
+
+
+def get_dynamic_spacing_multiplier(reversal_risk):
+    """1.0 = normal spacing, contracts toward SPACING_FLOOR as risk rises."""
+    return max(1.0 - reversal_risk, SPACING_FLOOR)
+
+
+def get_tp_pullback_ratio(reversal_risk):
+    """
+    0.0–1.0: fraction of distance from TP structural zone back toward
+    the DCA price to pull the TP.  Higher risk → TP placed closer to
+    DCA entry (smaller profit, but exits faster).
+    """
+    return reversal_risk * TP_PULLBACK_RATIO_MAX
+
 
 # ── LOGGING ───────────────────────────────────────────────────────────────────
 
-def _log_action(symbol, action, size, price, reason):
+def _log_action(symbol, action, size, price, reason,
+                reversal_risk=None, risk_signals=None):
     new = not os.path.exists(PM_HISTORY) or os.path.getsize(PM_HISTORY) == 0
     with open(PM_HISTORY, "a", newline="") as f:
         w = csv.writer(f)
         if new:
-            w.writerow(["timestamp", "symbol", "action", "size", "price", "reason"])
-        w.writerow([datetime.now(timezone.utc).isoformat(), symbol, action, size, price, reason])
+            w.writerow(["timestamp", "symbol", "action", "size", "price", "reason",
+                        "reversal_risk", "risk_signals"])
+        w.writerow([datetime.now(timezone.utc).isoformat(), symbol, action, size, price, reason,
+                    reversal_risk, json.dumps(risk_signals) if risk_signals else None])
 
 
-def _log_cycle(symbol, outcome, start_balance, end_balance, pnl_usd):
+def _log_cycle(symbol, outcome, start_balance, end_balance, pnl_usd,
+               reversal_risk=None, risk_adjusted=False):
     new = not os.path.exists(CYCLE_LOG) or os.path.getsize(CYCLE_LOG) == 0
     with open(CYCLE_LOG, "a", newline="") as f:
         w = csv.writer(f)
         if new:
             w.writerow(["timestamp", "symbol", "outcome", "start_balance",
-                        "end_balance", "pnl_usd", "pnl_pct"])
+                        "end_balance", "pnl_usd", "pnl_pct",
+                        "reversal_risk", "risk_adjusted"])
         pnl_pct = round((pnl_usd / start_balance) * 100, 4) if start_balance else 0
         w.writerow([datetime.now(timezone.utc).isoformat(), symbol, outcome,
-                    start_balance, end_balance, pnl_usd, pnl_pct])
+                    start_balance, end_balance, pnl_usd, pnl_pct,
+                    reversal_risk, risk_adjusted])
 
 
 # ── STATE ─────────────────────────────────────────────────────────────────────
@@ -146,27 +170,31 @@ def _load_trade_context():
 
 # ── CRITICAL EXIT ─────────────────────────────────────────────────────────────
 
-def _critical_exit(symbol, size, side, position_idx, reason):
+def _critical_exit(symbol, size, side, position_idx, reason,
+                   reversal_risk=None, risk_signals=None):
     print(f"\n🚨  CRITICAL EXIT — {reason}")
     close_side = "Sell" if side == "Buy" else "Buy"
     try:
         exchange.cancel_all_orders(symbol)
         r = exchange.place_market_close(symbol, close_side, position_idx, size)
         print(f"    ✅  Market close sent. Code: {r.get('retCode')}")
-        _log_action(symbol, "CRITICAL_EXIT", size, 0.0, reason)
+        _log_action(symbol, "CRITICAL_EXIT", size, 0.0, reason,
+                    reversal_risk, risk_signals)
     except Exception as e:
         print(f"    ❌  Market close failed: {e}")
 
 
 # ── DCA PRICE BUILDERS ────────────────────────────────────────────────────────
 
-def _build_dca_price(zone, side, mark, atr, deployed, tick_size):
+def _build_dca_price(zone, side, mark, atr, deployed, tick_size,
+                     spacing_multiplier=1.0):
     """
     Snap a zone anchor to a valid, spaced DCA price.
     Enforces: correct side of mark, min distance from mark, min spacing from prior tiers.
+    spacing_multiplier: 1.0 = normal spacing, < 1.0 = tighter (higher reversal risk).
     """
-    min_from_mark   = atr * DCA_MIN_DISTANCE_ATR
-    min_tier_gap    = atr * DCA_TIER_SPACING_ATR
+    min_from_mark   = atr * DCA_MIN_DISTANCE_ATR * spacing_multiplier
+    min_tier_gap    = atr * DCA_TIER_SPACING_ATR * spacing_multiplier
 
     if side == "Buy":          # LONG — DCA below mark
         price = min(zone, mark - min_from_mark)
@@ -182,29 +210,44 @@ def _build_dca_price(zone, side, mark, atr, deployed, tick_size):
     return exchange._round_price(price, tick_size)
 
 
-def _build_tp_price(tp_zone, dca_price, side, atr, tick_size):
+def _build_tp_price(tp_zone, dca_price, side, atr, tick_size,
+                    spacing_multiplier=1.0, tp_pullback_ratio=0.0):
     """
     Snap a TP zone to a valid, profitable TP price.
     Enforces: correct side of dca_price, min profit distance.
+    tp_pullback_ratio: 0.0 = no pullback (TP at zone), >0 = pull TP back
+                       from zone toward dca_price (smaller profit, faster exit).
     """
-    min_profit = atr * MIN_TP_PROFIT_ATR
+    min_profit = atr * MIN_TP_PROFIT_ATR * spacing_multiplier
 
-    if side == "Buy":
-        price = max(tp_zone, dca_price + min_profit)
+    if tp_pullback_ratio > 0:
+        pull = abs(tp_zone - dca_price) * tp_pullback_ratio
+        if side == "Buy":
+            price = tp_zone - pull
+        else:
+            price = tp_zone + pull
     else:
-        price = min(tp_zone, dca_price - min_profit)
+        price = tp_zone
+
+    # Floor: never place TP closer than min_profit from DCA price
+    if side == "Buy":
+        price = max(price, dca_price + min_profit)
+    else:
+        price = min(price, dca_price - min_profit)
 
     return exchange._round_price(price, tick_size)
 
 
-def _dca_zones_from_structure(side, mark, atr, highs, lows):
+def _dca_zones_from_structure(side, mark, atr, highs, lows,
+                              spacing_multiplier=1.0):
     """
     Build DCA zone anchors from swing levels.
     LONG: use swing lows below mark as natural support zones.
     SHORT: use swing highs above mark as natural resistance zones.
     Falls back to ATR multiples if no structural levels qualify.
+    spacing_multiplier: 1.0 = normal distance, < 1.0 = tighter.
     """
-    min_dist = atr * DCA_MIN_DISTANCE_ATR
+    min_dist = atr * DCA_MIN_DISTANCE_ATR * spacing_multiplier
     zones    = []
 
     if side == "Buy":
@@ -229,16 +272,18 @@ def _dca_zones_from_structure(side, mark, atr, highs, lows):
     return zones[:MAX_DCA_TIERS]
 
 
-def _tp_zones_from_structure(dca_prices, side, atr, highs, lows):
+def _tp_zones_from_structure(dca_prices, side, atr, highs, lows,
+                              spacing_multiplier=1.0):
     """
     For each DCA price, find the nearest structural TP target.
     LONG: nearest swing high above the DCA price.
     SHORT: nearest swing low below the DCA price.
     Falls back to MIN_TP_PROFIT_ATR × ATR above/below if no level qualifies.
+    spacing_multiplier: 1.0 = normal profit target, < 1.0 = tighter.
     """
     tp_zones = []
     for dca in dca_prices:
-        min_profit = atr * MIN_TP_PROFIT_ATR
+        min_profit = atr * MIN_TP_PROFIT_ATR * spacing_multiplier
         if side == "Buy":
             candidates = [h for h in highs if h > dca + min_profit]
             tp = min(candidates) if candidates else dca + atr * 0.5
@@ -254,7 +299,7 @@ def _tp_zones_from_structure(dca_prices, side, atr, highs, lows):
 def _replace_grid(symbol, side, position_idx, open_dca_orders,
                   mark, atr, highs, lows,
                   order_size_usd, leverage, min_qty, qty_step, tick_size,
-                  dca_budget):
+                  dca_budget, spacing_multiplier=1.0, tp_pullback_ratio=0.0):
     """Cancel existing DCA orders and deploy fresh tiers from structural zones."""
     print("🔄  Replacing DCA rescue grid …")
 
@@ -265,7 +310,8 @@ def _replace_grid(symbol, side, position_idx, open_dca_orders,
         except Exception as e:
             print(f"    ⚠️  Could not cancel order {o.get('orderId')}: {e}")
 
-    dca_zone_anchors = _dca_zones_from_structure(side, mark, atr, highs, lows)
+    dca_zone_anchors = _dca_zones_from_structure(side, mark, atr, highs, lows,
+                                                  spacing_multiplier)
 
     deployed_prices = []
     deployed_orders = []
@@ -276,11 +322,14 @@ def _replace_grid(symbol, side, position_idx, open_dca_orders,
             print(f"    ⛔  DCA budget cap ${round(dca_budget,2)} reached at tier {i+1}.")
             break
 
-        dca_price = _build_dca_price(zone, side, mark, atr, deployed_prices, tick_size)
+        dca_price = _build_dca_price(zone, side, mark, atr, deployed_prices, tick_size,
+                                     spacing_multiplier)
 
         # TP for this tier
-        tp_zone = _tp_zones_from_structure([dca_price], side, atr, highs, lows)[0]
-        tp_price = _build_tp_price(tp_zone, dca_price, side, atr, tick_size)
+        tp_zone = _tp_zones_from_structure([dca_price], side, atr, highs, lows,
+                                           spacing_multiplier)[0]
+        tp_price = _build_tp_price(tp_zone, dca_price, side, atr, tick_size,
+                                   spacing_multiplier, tp_pullback_ratio)
 
         # Sizing
         notional = max(order_size_usd * leverage, 5.1)
@@ -318,7 +367,8 @@ def _replace_grid(symbol, side, position_idx, open_dca_orders,
 def _recalibrate_tps(symbol, side, position_idx, active_tp_orders,
                      total_qty, unit_qty, units_count,
                      entry_price, mark, atr, highs, lows,
-                     order_size_usd, leverage, min_qty, qty_step, tick_size):
+                     order_size_usd, leverage, min_qty, qty_step, tick_size,
+                     spacing_multiplier=1.0, tp_pullback_ratio=0.0):
     """
     Replace standalone TP orders with fresh structural levels.
     Algo decision: replace if mark has moved more than 0.5× ATR since last TP run,
@@ -349,8 +399,8 @@ def _recalibrate_tps(symbol, side, position_idx, active_tp_orders,
     notional     = max(order_size_usd * leverage, 5.1)
     qty_decimals = len(str(qty_step).split(".")[-1])
     allocated    = 0.0
-    min_profit   = atr * MIN_TP_PROFIT_ATR
-    step_offset  = atr * 0.6
+    min_profit   = atr * MIN_TP_PROFIT_ATR * spacing_multiplier
+    step_offset  = atr * 0.6 * spacing_multiplier
 
     tp_orders = []
     for idx in range(units_count):
@@ -362,6 +412,13 @@ def _recalibrate_tps(symbol, side, position_idx, active_tp_orders,
         else:
             cands = [l for l in lows if l < base - min_profit - step_offset * idx]
             raw_tp = max(cands) if cands else base - min_profit - step_offset * idx
+
+        # Apply dynamic TP pullback when risk is elevated
+        if tp_pullback_ratio > 0:
+            if side == "Buy":
+                raw_tp = raw_tp - abs(raw_tp - base) * tp_pullback_ratio
+            else:
+                raw_tp = raw_tp + abs(raw_tp - base) * tp_pullback_ratio
 
         tp_price = exchange._round_price(raw_tp, tick_size)
 
@@ -414,7 +471,7 @@ def _recalibrate_tps(symbol, side, position_idx, active_tp_orders,
 
 # ── MAIN ──────────────────────────────────────────────────────────────────────
 
-def execute_strategy():
+def execute_strategy(reversal_risk=0.0, risk_signals=None):
     print("\n" + "─" * 50)
     print("  📊  Position Manager")
     print("─" * 50)
@@ -450,7 +507,8 @@ def execute_strategy():
                 outcome = "TP_HIT" if pnl >= 0 else "CLOSED_LOSS"
                 print(f"    Cycle ended. Start: ${cycle_start_balance} → "
                       f"Now: ${current_equity} | PnL: ${pnl}")
-                _log_cycle("UNKNOWN", outcome, cycle_start_balance, current_equity, pnl)
+                _log_cycle("UNKNOWN", outcome, cycle_start_balance, current_equity, pnl,
+                           reversal_risk=reversal_risk, risk_adjusted=(reversal_risk > 0))
             except Exception:
                 pass
         return
@@ -490,9 +548,11 @@ def execute_strategy():
                 f"Equity dropped {round(drop_pct, 3)}% below cycle start "
                 f"${cycle_start_balance} (limit {CYCLE_STOP_PCT}%)."
             )
-            _critical_exit(symbol, size, side, position_idx, reason)
+            _critical_exit(symbol, size, side, position_idx, reason,
+                           reversal_risk, risk_signals)
             _log_cycle(symbol, "CYCLE_STOP", cycle_start_balance, current_equity,
-                       round(current_equity - cycle_start_balance, 4))
+                       round(current_equity - cycle_start_balance, 4),
+                       reversal_risk=reversal_risk, risk_adjusted=(reversal_risk > 0))
             return
         else:
             print(f"    ✅  Within limit.")
@@ -543,6 +603,21 @@ def execute_strategy():
     units_count = max(1, math.floor(total_qty / unit_qty))
     print(f"    Unit qty: {unit_qty}  |  Active units: {units_count}")
 
+    # ── Dynamic risk scaling ────────────────────────────────────────────────
+    if reversal_risk > 0:
+        spacing_mult = get_dynamic_spacing_multiplier(reversal_risk)
+        tp_pullback  = get_tp_pullback_ratio(reversal_risk)
+        print(f"\n🔴  Reversal risk: {reversal_risk:.2f}  |  "
+              f"Spacing mult: {spacing_mult:.2f}  |  "
+              f"TP pullback: {tp_pullback:.2f}")
+        if risk_signals:
+            active = {k: v for k, v in risk_signals.items() if "True" in str(v)}
+            if active:
+                print(f"    Signals: {active}")
+    else:
+        spacing_mult = 1.0
+        tp_pullback  = 0.0
+
     # ── Grid audit: HOLD or REPLACE? ──────────────────────────────────────────
     last_grid_price = state.get("last_grid_price") or entry_price
     grid_age        = time.time() - state.get("grid_placed_at", 0)
@@ -572,7 +647,7 @@ def execute_strategy():
             symbol, side, position_idx, open_dca_orders,
             mark_price, atr, highs, lows,
             order_size_usd, leverage, min_qty, qty_step, tick_size,
-            dca_budget,
+            dca_budget, spacing_mult, tp_pullback,
         )
         state["last_grid_price"] = mark_price
         state["grid_placed_at"]  = time.time()
@@ -592,6 +667,7 @@ def execute_strategy():
             total_qty, unit_qty, units_count,
             entry_price, mark_price, atr, highs, lows,
             order_size_usd, leverage, min_qty, qty_step, tick_size,
+            spacing_mult, tp_pullback,
         )
         state["last_tp_run"] = now_ts
     elif tp_elapsed < TP_RECALIBRATE_S:
