@@ -1,110 +1,191 @@
-# BTB-G v1 — Autonomous AI Micro-Scalping Bot
+# BTB-G v2 — Autonomous Algo Scalping Bot
 
-BTB-G v1 is a fully autonomous cryptocurrency scalping bot for Bybit Linear Perpetual markets. It uses a multi-stage market screening pipeline, Google Gemini AI for trade selection and position management decisions, and a No-SL DCA strategy to capture short-term price expansions with dynamic leverage.
-
----
-
-## Strategy Overview
-
-The bot targets small, high-probability price moves using high leverage on a small margin position. There is no stop-loss. If a trade moves against the entry, the Position Manager deploys a DCA safety grid to average down and rescue the position. Every order — initial entry and all DCA tiers — carries an embedded partial take-profit. An hourly TP recalibration cycle actively manages exits on positions that have grown beyond the initial entry.
+BTB-G v2 is a fully autonomous cryptocurrency scalping bot for Bybit Linear Perpetual markets. All trading decisions — coin selection, direction, entry, take-profit, DCA rescue grid management, and emergency exit — are made by deterministic Python logic with zero AI calls during trading.
 
 ---
 
-## Project Structure
+## Strategy overview
+
+### The core idea
+
+Every 5 minutes the bot scans all Bybit USDT perpetual pairs, identifies the single highest-quality trending coin, and enters a small leveraged position. A take-profit order is placed at the nearest structural resistance (long) or support (short) level, pulled back slightly from the level for safety. If the trade goes right, the TP fills automatically and the cycle ends. If it doesn't, a rescue grid takes over.
+
+**The goal is simple: get the entry right so often that the rescue grid rarely needs to do its job.**
+
+---
+
+## Capital allocation and position sizing
+
+### Account size and margin per trade
+
+The bot is designed for a **$100 account** with `ORDER_SIZE_PCT = 0.25`. This means each trade risks **$0.25 of margin** — 0.25% of the wallet per cycle.
+
+This is intentionally tiny. Here's why it matters:
+
+- **DCA rescue affordability.** With `MAX_DCA_BUDGET = $25`, the rescue grid has 100× the initial margin to work with. A $0.25 entry can be rescued by up to 3 DCA tiers before hitting the budget cap.
+- **Cycle stop room.** With a 10% cycle stop (`CYCLE_STOP_PCT = 10.0`), the account can absorb a $10 adverse swing before the emergency exit fires. That's 40× the initial margin — a very wide buffer relative to the position size.
+- **Compounding stays intact.** Because each loss is so small in absolute terms, a bad cycle doesn't materially impair the account's ability to run the next cycle at the same capacity.
+
+### Why BTC is blacklisted
+
+BTC's minimum order quantity on Bybit exceeds the notional value of a $0.25 margin position at any reasonable leverage. It is excluded via `BLACKLISTED_PAIRS` in `config.py` (defaults to `["BTCUSDT"]`), enforced at two points: the screener's ticker pre-filter (so it's never even scored as a candidate) and a defensive re-check in the selector (in case `screener_output.json` is stale or hand-edited). BTC candles are still fetched for regime analysis (BULLISH/BEARISH/CHOPPY) — it's just never selected as a trade itself. Add more symbols to the list if other pairs have the same minimum-size problem.
+
+---
+
+## Leverage: dynamic, return-targeted
+
+Leverage is not fixed. It is solved per trade to hit `ROM_TARGET_PCT` (set in `config.py`, default 35%, pick a value in the 30–40% band) based on the actual anticipated price move to the safe TP.
 
 ```
-btb-g-v1/
+leverage = ROM_TARGET_PCT / (move_pct × 100)
+```
+
+**Example:** If the safe TP is 1.2% from entry and `ROM_TARGET_PCT = 35`:
+```
+leverage = 35 / 1.2 ≈ 29× → floored to 29×
+```
+
+This means leverage rises when the TP is close (small move needs more leverage to be worth it) and falls when the TP is far (large move is already profitable at lower leverage). It scales naturally to the opportunity, not to an arbitrary fixed multiplier.
+
+Leverage is always floored (never rounded up) and clamped to the symbol's max leverage. If clamping pushes the achieved RoM below `MIN_ROM_PCT`, the trade is skipped — `ROM_TARGET_PCT` should always sit above `MIN_ROM_PCT` so this only happens when the symbol's max leverage genuinely can't reach the floor. If the resulting order value is still below Bybit's $5.1 minimum notional even at the clamped leverage, margin (not leverage) is raised just enough to clear it — leverage stays anchored to the RoM target.
+
+### Leverage and liquidation on cross margin
+
+The bot operates on **cross margin**. This is a deliberate choice:
+
+- The entire $100 wallet backs each position.
+- A $0.25 margin position at 29× leverage is only ~$7.25 notional. The coin would need to move nearly the entire account's worth against you before liquidation is possible — effectively impossible in normal market conditions.
+- Cross margin eliminates the per-position liquidation risk that isolated margin creates. The cycle stop guard is the real floor, not a liquidation price.
+
+**The risk on cross margin is not liquidation. It is accumulated unrealised loss while the position is held open.** If the coin moves sharply against the entry and the DCA grid fills, capital is tied up waiting for recovery. The cycle stop guard prevents this from becoming a permanent drain.
+
+---
+
+## Risk management
+
+### Layer 1 — Entry quality (primary defence)
+
+The most important risk control is **not entering bad trades in the first place**. The screener and selector work together to enforce this:
+
+- 4-stage screener filters 600+ pairs down to the top 5 on trend clarity, liquidity, volatility, and momentum alignment. Blacklisted pairs (see above) are excluded before scoring even starts.
+- The selector runs five hard entry-quality gates before any TP or leverage math happens. Any single failure skips the trade outright — these are deliberately strict, not scored:
+  1. **Candle body confirmation** — rejects if the current 15m candle is already a large momentum candle (> 0.7× ATR body) in the trade's direction. Prevents buying/selling into a move that's likely already over by the time the order fills.
+  2. **VWAP proximity** — rejects if entry is more than 0.5× ATR from VWAP on the wrong side. Far-from-VWAP entries tend to be momentum chases that mean-revert before continuing.
+  3. **RSI extreme** — rejects LONG above RSI 72 or SHORT below RSI 28. Entries at RSI extremes are statistically likely to pause or reverse before reaching TP.
+  4. **Required volume spike** — rejects if volume spike is below 1.3×, regardless of how well the trade scores elsewhere. A move without participation lacks conviction.
+  5. **Structural proximity** — rejects if entry is more than 0.4× ATR from the nearest swing level. An entry with no nearby support/resistance is "in open air" with no structural reason to hold or continue.
+- The selector then applies a profitability gate: if the safe TP (after a 15% pullback from the structural level) cannot return at least `MIN_ROM_PCT` on margin even at the symbol's max leverage, the trade is skipped entirely.
+- A 7-factor confidence score (ADX, RSI, EMA stack, VWAP, volume spike, BB squeeze, 1h EMA) must clear a threshold before any order is placed.
+- Counter-regime trades (e.g. LONG when BTC is BEARISH) require a higher confidence score (70 vs 55).
+- BTC regime CHOPPY can optionally be skipped entirely (`SKIP_CHOPPY_REGIME = True`) instead of falling back to the orderbook-imbalance tiebreak — CHOPPY entries tend to be the lowest quality since there's no clear macro direction to lean on.
+
+**Every gate that fires is a trade that didn't need the rescue grid.** This is the real profitability driver.
+
+### Layer 2 — DCA rescue grid (secondary defence)
+
+When a trade goes against the entry, the Position Manager (running every 15 minutes) deploys a rescue grid of limit buy orders at structural support levels below the mark price (for longs) or structural resistance above (for shorts). Each DCA tier has its own take-profit order.
+
+The rescue grid averages down the cost basis so that when price recovers even partially, all layers can exit profitably.
+
+Key parameters:
+- `MAX_DCA_TIERS = 3` — maximum rescue tiers
+- `MAX_DCA_BUDGET = $25` — hard dollar cap across all DCA tiers
+- Tiers are anchored to swing levels; ATR multiples used as fallback
+- Minimum 0.5× ATR spacing from mark; minimum 0.4× ATR between tiers
+
+**The rescue grid is designed to be used rarely. When it fires frequently, it means entry quality has degraded — the screener thresholds or confidence floor should be reviewed.**
+
+### Layer 3 — Cycle stop guard (last resort)
+
+At the start of every PM cycle, the bot compares current wallet equity against `cycle_start_balance` (snapshotted before the entry order was placed).
+
+```
+drop_pct = (cycle_start_balance - current_equity) / cycle_start_balance × 100
+if drop_pct >= CYCLE_STOP_PCT (10%):
+    cancel all orders → market close → log cycle
+```
+
+`current_equity` includes unrealised PnL in real time (Bybit's `total_wallet_balance`). A 10% stop means the account can absorb a **$10 loss** before the emergency exit fires. At $0.25 initial margin and a $25 DCA budget, hitting this stop requires a severe, sustained adverse move with all DCA tiers filled and still going wrong.
+
+**This stop is the backstop against rare black-swan events, not a normal exit mechanism.** If it fires more than once every 20–30 cycles, entry quality needs to be fixed.
+
+---
+
+## Why pm.py should rarely be needed
+
+The PM is the rescue system. A healthy bot should spend most of its time in this pattern:
+
+```
+Screener → Selector → Order placed → TP fills → Cycle ends cleanly
+```
+
+The PM is only active when price moves against the entry. The goal is to make entries precise enough that this is the exception, not the rule.
+
+How to measure this: track `cycle_log.csv`. If the majority of outcomes are `TP_HIT`, the strategy is working as intended. If `CYCLE_STOP` events appear regularly, the entry gates need tightening.
+
+---
+
+## How the strategy works — step by step
+
+**Opening a trade:** Every 5 minutes the bot scans all USDT perpetual pairs, scores them through a 4-gate pipeline, and picks the top candidate (blacklisted pairs excluded). The selector then runs five entry-quality gates (candle body, VWAP proximity, RSI extreme, required volume spike, structural proximity) — any failure skips the trade before TP or leverage are even calculated. If it passes, it enters a small leveraged position sized to hit `ROM_TARGET_PCT` on the expected move. A take-profit order is placed at the nearest structural level, pulled back 15% toward entry for safety. If the expected return after that pullback is less than `MIN_ROM_PCT` (20%) even at max leverage, or confidence is below threshold, the trade is skipped.
+
+**When the trade goes right:** Price reaches the safe TP. The order fills automatically. Cycle ends cleanly. The bot waits for the next screener cycle.
+
+**When the trade goes wrong:** Price moves against the entry. No stop-loss fires on the individual position. Instead, the Position Manager deploys the DCA rescue grid — limit orders at lower structural support levels, each with its own TP. When price recovers, all layers exit profitably even if the initial entry was underwater.
+
+**Emergency exit:** At the start of every PM cycle, if wallet equity has dropped more than `CYCLE_STOP_PCT` (10%) below `cycle_start_balance`, the bot cancels all orders and closes at market price immediately.
+
+---
+
+## Project structure
+
+```
+btb-g-v2/
 │
 ├── core/
-│   ├── exchange.py          ← ALL Bybit interaction: session, data, order placement
-│   ├── indicators.py        ← Pure TA math: EMA, ATR, RSI, ADX, BB, VWAP, swings
-│   ├── gemini.py            ← Gemini API client: retries, structured schema support
-│   ├── analysis.py          ← Multi-timeframe snapshot builder for a single symbol
-│   └── screener.py          ← Ticker pre-filter + 3-gate screener + composite scoring
+│   ├── exchange.py       ← All Bybit interaction: session, data, order placement
+│   ├── indicators.py     ← Pure TA math: ATR, RSI, ADX, EMA, BB, VWAP, swing levels
+│   ├── analysis.py       ← Builds multi-timeframe indicator snapshot for one symbol
+│   ├── screener.py       ← Ticker pre-filter + 3-gate scoring pipeline
+│   └── gemini.py         ← Gemini API client (reserved, not used in trading)
 │
 ├── flow/
-│   ├── gemini_screen.py     ← AI coin selection and execution parameter generation
-│   ├── order.py             ← Entry order: leverage sync, qty calculation, placement
-│   ├── pm.py                ← Position Manager: DCA grid + hourly TP recalibration
-│   └── pnl.py               ← Fetch and display closed PnL history
+│   ├── selector.py       ← Algo trade selector: coin → direction → entry → safe TP → decision
+│   ├── order.py          ← Entry order: snapshots balance, syncs leverage, places limit + TP
+│   ├── pm.py             ← Position manager: cycle stop, DCA grid, hourly TP recalibration
+│   └── pnl.py            ← Fetch and display closed trade history
 │
-├── dash/                    ← Web performance dashboard (Flask + Chart.js)
-│   ├── app.py               ← Flask server: API routes + stats computation
-│   ├── db.py                ← SQLite helpers: schema, insert, fetch, summary
-│   ├── pnl.py               ← CLI: manual incremental PnL update
-│   └── static/
-│       ├── index.html       ← Single-page dashboard UI
-│       ├── main.js          ← Chart rendering, data binding, UI interactions
-│       └── style.css        ← Styles (Inter + JetBrains Mono)
+├── dash/                 ← Web performance dashboard (Flask + Chart.js)
 │
-├── logs/                    ← All generated artifacts (auto-created)
-│   ├── screener_output.json
-│   ├── gemini_decision.json
-│   ├── last_order.json
-│   ├── gate_skip_log.csv
-│   ├── pm_history.csv
-│   ├── pm_state.json
-│   └── pnl_history.json
+├── logs/
+│   ├── screener_output.json   ← Screener → selector
+│   ├── decision.json          ← Selector → order
+│   ├── last_order.json        ← Order → pm (includes cycle_start_balance)
+│   ├── gate_skip_log.csv      ← Screener gate rejections
+│   ├── pm_history.csv         ← Every PM action with prices and reasons
+│   ├── pm_state.json          ← Persisted PM state (grid age, last TP run)
+│   └── cycle_log.csv          ← Per-cycle outcome: start balance, end balance, PnL
 │
-├── paths.py                 ← Central file path constants
-├── config.py                ← Your credentials and settings (never commit)
-├── config.py.example        ← Template — copy to config.py and fill in
-├── looper.py                ← Autonomous loop entry point
-├── main.py                  ← Interactive CLI dashboard
-└── README.md
+├── paths.py              ← All file path constants in one place
+├── config.py             ← Your credentials and settings (never commit)
+├── config.py.example     ← Template
+├── looper.py             ← Autonomous loop entry point
+└── main.py               ← Interactive CLI
 ```
-
-See [`dash/README.md`](dash/README.md) for full dashboard documentation.
 
 ---
 
-## Architecture
+## Module responsibilities
 
-### Core principle: strict separation of concerns
-
-| Module | Responsibility |
-|---|---|
-| `core/exchange.py` | Single pybit session created at import time. Every Bybit API call — market data, order placement, cancellation, leverage — goes through here. No other module imports pybit. |
-| `core/indicators.py` | Pure math functions. Takes numbers in, returns numbers out. No I/O, no exchange knowledge. |
-| `core/analysis.py` | Fetches 15m, 1h, and 5m candles for a symbol and computes the full indicator suite. Returns a flat snapshot dict used by both the screener and Gemini screen. |
-| `core/screener.py` | Scores all tickers using free data, then runs a 3-gate filter to find the best scalping candidates. |
-| `flow/gemini_screen.py` | Pre-ranks enriched candidates, asks Gemini to select coin and direction, resolves leverage and margin in pure Python, then asks Gemini for entry and TP levels only. All arithmetic (RoM, RR, price move %) is computed here in Python post-response. |
-| `flow/order.py` | Reads `gemini_decision.json`, syncs leverage, calculates quantity, places the entry limit order. |
-| `flow/pm.py` | Manages the open position: receives structural zone anchors from Gemini, places all DCA/TP orders with Python-computed prices, spacing, sizing, and validation. |
-| `looper.py` | Wall-clock aligned autonomous loop that orchestrates the full pipeline. |
-| `main.py` | Interactive CLI dashboard for manual control. |
-
-### Gemini / Python division of labour
-
-This is the most important architectural decision in the codebase. LLMs are excellent at structural judgment and unreliable at arithmetic. Python is perfect at arithmetic. The entire codebase enforces this split:
-
-| Gemini decides | Python handles |
-|---|---|
-| Which coin and direction | All price validation and clamping |
-| Structural zone anchors (demand/supply levels) | ATR spacing between DCA tiers |
-| TP zone anchors (where price will stall) | RoM, RR, price move % calculations |
-| Confidence score | Qty sizing, min_qty, tick_size rounding |
-| Entry level (structural reference) | Direction guard (above/below mark) |
-| HOLD / REPLACE_GRID / CRITICAL_EXIT | Staircase ordering and de-duplication |
-| Whether current TPs are stale | Min-profit floor on every TP |
-
-Gemini never computes RoM, RR ratios, or exact prices for exchange orders. It identifies structural zones; Python converts them to valid, sized, validated orders.
-
-### Pipeline data flow
-
-```
-screener.py  →  [screener_output.json]
-                       ↓
-              gemini_screen.py  →  [gemini_decision.json]
-                                          ↓
-                                      order.py  →  [last_order.json]
-                                                          ↓
-                                                        pm.py
-                                               (reads last_order.json
-                                                and gemini_decision.json)
-```
-
-Each step is file-decoupled. Any step can be run standalone for testing without affecting the others.
+| Module | What it does | What it never does |
+|---|---|---|
+| `core/exchange.py` | Every Bybit API call | Business logic |
+| `core/indicators.py` | Pure math on price arrays | I/O of any kind |
+| `core/analysis.py` | Fetches candles, returns indicator snapshot | Trading decisions |
+| `core/screener.py` | Ranks coins by signal quality, excludes blacklisted pairs | Order placement |
+| `flow/selector.py` | Picks coin, direction, entry, safe TP, leverage; calls exchange only for wallet balance, instrument info, and (CHOPPY-only) orderbook — never re-fetches candles already computed by the screener | Re-fetching data the screener already has |
+| `flow/order.py` | Places the entry order, reuses instrument info from `decision.json` when available | Screening or selection |
+| `flow/pm.py` | Manages open position | Entry decisions |
 
 ---
 
@@ -112,14 +193,13 @@ Each step is file-decoupled. Any step can be run standalone for testing without 
 
 ### Requirements
 
-- Python 3.8+
-- Bybit Unified Trading Account (UTA) with API keys enabled
-- Google Gemini API key
-
-### Install dependencies
-
 ```bash
 pip install requests pybit
+```
+
+Optional (dashboard only):
+```bash
+pip install flask
 ```
 
 ### Configure
@@ -131,321 +211,266 @@ cp config.py.example config.py
 Edit `config.py`:
 
 ```python
-BYBIT_API_KEY    = "your_bybit_key"
-BYBIT_API_SECRET = "your_bybit_secret"
+# Bybit API
+BYBIT_API_KEY    = "your_key"
+BYBIT_API_SECRET = "your_secret"
 
-GEMINI_API_KEY   = "your_gemini_key"
-GEMINI_MODEL     = "gemini-2.0-flash-lite"
+# Position sizing — $100 account model
+ORDER_SIZE_PCT   = 0.25    # Margin per trade as % of wallet (0.25 = $0.25 on $100)
 
-TESTNET          = True     # True = paper trading, False = live
+# Profitability gate
+MIN_ROM_PCT      = 20.0    # Minimum return-on-margin % after TP pullback to enter
+TP_PULLBACK_PCT  = 15.0    # Pull TP this % closer to entry before checking MIN_ROM_PCT
 
-LEVERAGE         = 25       # Unused fallback (leverage is now resolved in gemini_screen.py)
-ORDER_SIZE_PCT   = 0.25     # Margin per trade as % of wallet balance (e.g. 0.25 = 0.25%)
+# Dynamic leverage target — pick a value in the 30-40% band, above MIN_ROM_PCT
+ROM_TARGET_PCT   = 35.0    # Leverage is solved per trade to hit this RoM on the safe TP
 
-TP_ORDER_TYPE    = "Limit"  # "Limit" or "Market" — applies to all TP orders
+# Pair blacklist — never selected as a candidate, still used for regime analysis
+BLACKLISTED_PAIRS = ["BTCUSDT"]
+
+# CHOPPY regime handling
+SKIP_CHOPPY_REGIME = False # True = skip the cycle entirely in CHOPPY BTC regime
+                            # instead of falling back to orderbook imbalance
+
+# Cycle stop-loss — 10% of account, not 5%
+CYCLE_STOP_PCT   = 10.0    # Exit everything if equity drops this % from cycle start
+
+# DCA rescue grid
+MAX_DCA_TIERS    = 3       # Max rescue tiers
+MAX_DCA_BUDGET   = 25.0    # Max total USD across all DCA tiers
+
+# Order settings
+TP_ORDER_TYPE    = "Limit" # "Limit" or "Market"
+
+# Paper trading vs live
+TESTNET          = True
 ```
 
-Switch to live trading: set `TESTNET = False`. All exchange connections update automatically.
+Set `TESTNET = False` only when ready to trade live.
 
 ---
 
-## Position Sizing
+## Running
 
-Order size and leverage are resolved dynamically each cycle in `gemini_screen.py`, in pure Python — Gemini never sets either value.
-
-`ORDER_SIZE_PCT` sets the starting margin per trade as a percentage of your live Unified Trading wallet balance: `order_size_usd = balance × (ORDER_SIZE_PCT / 100)`. This happens before Gemini's first call.
-
-Once Gemini picks a coin (Step 1), the bot fetches that symbol's max leverage from Bybit and resolves final leverage and margin before Gemini ever sees them:
-
-1. `needed_leverage = ceil(5.1 / order_size_usd)` — the leverage required to bring this margin's order value up to Bybit's $5.1 USDT minimum.
-2. **If `needed_leverage` fits under the symbol's max leverage** → leverage is set to `needed_leverage`. Margin stays exactly as configured.
-3. **If the symbol's max leverage isn't enough on its own** → leverage is capped at max leverage, and margin is raised instead: `order_size_usd = 5.1 / max_leverage`. A warning is printed.
-
-This pre-determined `leverage` and `order_size_usd` are passed into Gemini's second call as fixed facts. Gemini identifies structural entry and TP levels; Python computes the resulting RoM from those values.
-
-`order.py` reads the final `leverage` and `margin_size_usd` straight from `gemini_decision.json`. `pm.py` reads the same from `last_order.json` to size all DCA tiers consistently.
-
-Set `ORDER_SIZE_PCT` to **0.25 or less**. The No-SL DCA strategy needs free margin available to deploy rescue grids.
-
-> Example: $100 wallet → `ORDER_SIZE_PCT = 0.15` → $0.15 margin. If max leverage on the chosen pair is 50x, leverage resolves to 34x ($0.15 × 34 ≈ $5.1). If max leverage is only 10x, margin is raised to $0.51 ($0.51 × 10 = $5.1), with a warning logged.
-
----
-
-## Running the Bot
-
-### Interactive dashboard
-
-```bash
-python3 main.py
-```
-
-| Option | Action |
-|---|---|
-| `1` | Run SGSO pipeline once |
-| `2` | Start autonomous looper |
-| `3` | View closed PnL history |
-| `4` | Exit |
-
-### Looper directly
+### Looper (recommended)
 
 ```bash
 python3 looper.py
 ```
 
-### Individual modules (for testing)
+Runs forever, wall-clock aligned to 5-minute ticks. Stop with `Ctrl+C`.
+
+### Interactive CLI
 
 ```bash
-python3 -m core.screener         # Market scan → logs/screener_output.json
-python3 -m flow.gemini_screen    # AI selection → logs/gemini_decision.json
-python3 -m flow.order            # Place entry order (needs gemini_decision.json)
-python3 -m flow.pm               # Run Position Manager once
-python3 -m flow.pnl              # Fetch PnL → logs/pnl_history.json
+python3 main.py
+```
+
+Options: run pipeline once, start looper, view PnL history.
+
+### Individual stages (for testing)
+
+```bash
+python3 -m core.screener      # Scan market → logs/screener_output.json
+python3 -m flow.selector      # Select trade → logs/decision.json
+python3 -m flow.order         # Place entry  → logs/last_order.json
+python3 -m flow.pm            # Run PM once
+python3 -m flow.pnl           # Fetch PnL history
 ```
 
 ---
 
-## Loop Cadence
+## Loop cadence
 
-**Every 5 minutes:**
-- Check for active positions on the exchange.
-- No position → run the full SGSO pipeline (Screener → Gemini → Order).
-- Position open → hold until PM is due.
-
-**Every 15 minutes (position open):**
-- Run the Position Manager to audit and recalibrate the DCA safety grid.
-
-**Every 60 minutes (position open, if ≥2 units filled):**
-- Run hourly TP recalibration inside the PM cycle (see Position Management below).
-
-Loop ticks are wall-clock aligned (:00, :05, :10 …) so cycles never drift.
+```
+Every 5 minutes:
+  ├── Position open?
+  │     Yes → Has 15 minutes passed since last PM run?
+  │               Yes → Run pm.py
+  │               No  → Wait
+  │
+  └── No position → Run full pipeline:
+        [1/3] screener.py   → find best coin
+        [2/3] selector.py   → decide entry, safe TP, check gates
+        [3/3] order.py      → snapshot balance, place order
+```
 
 ---
 
 ## Screener
 
-The screener runs in four stages. Each stage uses the cheapest available data and eliminates coins early to avoid wasting API calls downstream.
+Four-stage pipeline that reduces 600+ pairs to the top 5 candidates using the minimum API calls at each stage.
 
-### Stage 0 — Ticker Pre-Filter (zero extra API calls)
+**Stage 0 — Ticker pre-filter (1 API call total)**
+Single `get_all_tickers` call. Hard cuts on price, 24h volume ($30M min), open interest ($5M min), and price change (0.3%–20%). Surviving coins scored on volume, change %, OI, and spread.
 
-`get_all_tickers` is a single call returning all Bybit linear pairs. The pre-filter scores every USDT pair using fields already in that response.
+**Stage 1 — Gate 1: Liquidity (1 call per coin)**
+Live orderbook. Minimum $50K depth each side, spread ≤ 0.05%.
 
-**Hard cuts — coin eliminated immediately if:**
-- Price below $0.00001 (dust)
-- 24h turnover below $30M
-- Open interest below $5M
-- |24h change| below 0.3% (dead/ranging)
-- |24h change| above 20% (blow-off or crash)
-- No valid bid1/ask1 prices
+**Stage 2 — Gate 2: Volatility (1 call per coin)**
+15m ATR must be 0.3%–4.5% of price. Eliminates dead movers and chaotic coins cheaply before fetching 1h data.
 
-**Pre-filter scoring (weights total 100%):**
+**Stage 3 — Gate 3: Trend + composite score (2 calls per coin)**
+ADX ≥ 18 on 15m and 1h. Composite score weights: ADX 15m (24%), volume spike (20%), BB squeeze (20%), RSI neutrality (16%), ADX 5m (20%).
 
-| Signal | Weight | Logic |
-|---|---|---|
-| 24h Volume | 35% | Log-normalised against $30M floor |
-| 24h Change % | 35% | Bell curve — peak score at 5–10%, tapers below 3% and above 15% |
-| Open Interest | 20% | Log-normalised against $5M floor |
-| Spread (bid1/ask1) | 10% | Tighter = higher score |
-
-Survivors are ranked by pre-score. Only ranked survivors proceed to Gate 1, typically reducing 600+ pairs to 15–25.
-
-### Stage 1 — Gate 1: Liquidity (one orderbook call per coin)
-
-Fetches the live orderbook top 20 levels. Checks combined bid and ask depth ≥ $50K each side, and spread ≤ 0.05%.
-
-### Stage 2 — Gate 2: Volatility (one 15m kline call per coin)
-
-Computes 15m ATR. Coins with ATR% outside 0.3–4.5% of price are eliminated before fetching additional timeframes.
-
-### Stage 3 — Gate 3: Trend + Full Scoring (two kline calls per coin)
-
-`build_snapshot` reuses the 15m candles already fetched in Gate 2, then fetches 1h and 5m candles with 200ms pacing. Gate 3 checks ADX ≥ 18 on 15m and ≥ 15 on 1h. Passing coins receive a composite score and the top 5 are saved.
-
-**Composite score weights:**
-
-| Signal | Weight (no 5m) | Weight (with 5m) |
-|---|---|---|
-| ADX 15m | 35% | 24% |
-| Volume spike | 25% | 20% |
-| BB squeeze intensity | 25% | 20% |
-| RSI neutrality (proximity to 50) | 15% | 16% |
-| ADX 5m | — | 20% |
+Top 5 scores saved to `screener_output.json`.
 
 ---
 
-## AI Decision Flow
+## Trade selection (selector.py)
 
-### Step 1 — Coin and direction selection (`gemini_screen.py`)
+**Coin:** Top composite score from screener — no re-ranking. Blacklisted pairs are filtered again here as a defensive check in case `screener_output.json` is stale.
 
-Top 5 screener candidates are enriched with live orderbook depth, recent trade flow, funding rate, and 5m candle context. Before sending to Gemini, signals are **pre-ranked** across all candidates (e.g. `adx_rank: #1/5`, `vol_rank: #2/5`). This removes the need for Gemini to do relative comparison arithmetic — it reads signal quality directly.
+**No redundant data fetching:** the screener already computes a full indicator snapshot (candles, ATR, RSI, VWAP, swing levels, etc.) for its top 5 candidates and writes it into `screener_output.json`. The selector reuses that exact snapshot for the winning coin instead of calling the exchange again for the same klines — the data is seconds old, so re-fetching would just be a duplicate API call for an unchanged answer.
 
-Gemini selects the single best coin and direction with a written thesis, citing specific rank advantages.
+**Direction:**
 
-### Leverage and margin resolution (pure Python, `gemini_screen.py`)
+| BTC Regime | Direction |
+|---|---|
+| BULLISH | LONG (locked) |
+| BEARISH | SHORT (locked) |
+| CHOPPY | Live orderbook: bid-heavy → LONG, ask-heavy → SHORT, neutral → LONG. Or skipped entirely if `SKIP_CHOPPY_REGIME = True`. |
 
-Once the coin is chosen, the bot fetches its max leverage from Bybit and resolves the final `leverage` and `order_size_usd` so order value clears the $5.1 USDT minimum — see [Position Sizing](#position-sizing). This happens entirely in Python, between Gemini's two calls.
+**Entry:** Current close price (from the reused snapshot).
 
-### Step 2 — Execution parameters (`gemini_screen.py`)
+**Entry-quality gates — run before any TP or leverage math, any failure is a hard SKIP:**
 
-A fresh indicator snapshot is fetched for the chosen coin. Gemini's only task is:
-- **Entry** — current close or a slightly improved structural level
-- **TP** — the single nearest credible structural resistance (LONG) or support (SHORT)
-- **Confidence** — 0–100
+| Gate | Rule |
+|---|---|
+| Candle body | Skip if current 15m candle body > `0.7× ATR` and already extended in the trade's direction |
+| VWAP proximity | Skip if entry is more than `0.5× ATR` from VWAP on the wrong side |
+| RSI extreme | Skip LONG if RSI > 72, skip SHORT if RSI < 28 |
+| Volume spike | Skip if volume spike < `1.3×` — required, not just scored |
+| Structural proximity | Skip if entry is more than `0.4× ATR` from the nearest swing level |
 
-Gemini does NOT calculate RoM, price move %, or RR ratios. Those are computed in Python after the response:
+**Raw TP:** Nearest structural level beyond `0.8× ATR` from entry:
+1. Nearest swing high (LONG) or swing low (SHORT)
+2. Bollinger Band upper/lower
+3. `1.2× ATR` fallback
 
-```python
-realized_move_pct = abs(tp - entry) / entry
-realized_rom_pct  = round(realized_move_pct * leverage * 100, 2)
-est_rr            = round(abs(tp - entry) / atr_15m, 2)
+**Safe TP:** Raw TP pulled `TP_PULLBACK_PCT`% back toward entry.
+
+```
+Example: entry=1000, raw TP=1020, pullback=15%
+  move = 20
+  pull = 20 × 0.15 = 3
+  safe TP = 1020 - 3 = 1017
 ```
 
-If the estimated RR falls below `MIN_RR` (1.8), confidence is penalised by 15 points before applying the threshold check.
+**Dynamic leverage:** Solved to hit `ROM_TARGET_PCT` on the safe-TP move, floored (never rounded up) and clamped to the symbol's max leverage:
 
-### Regime-aware confidence threshold
+```
+leverage = floor(ROM_TARGET_PCT / (move_pct × 100))
+leverage = clamp(leverage, 1, symbol_max_leverage)
+```
 
-Counter-regime trades — a LONG in a BEARISH BTC market, or a SHORT in a BULLISH market — require higher conviction. The confidence threshold is automatically raised from 60 to 75 for these setups. This is surfaced in the output and recorded in `gemini_decision.json` as `counter_regime: true`.
+If the order value at that leverage is still below Bybit's $5.1 minimum notional, margin is raised just enough to clear it (leverage itself stays anchored to the RoM target, not bumped to fix sizing).
 
----
+**Profitability gate:**
+```
+rom_pct = move_pct × leverage × 100   # leverage already solved above
+if rom_pct < MIN_ROM_PCT → SKIP
+```
+This only fires when the symbol's max leverage isn't enough to reach `MIN_ROM_PCT` even after clamping — in normal conditions `ROM_TARGET_PCT` (sitting above `MIN_ROM_PCT`) is achieved directly.
 
-## Position Management
+**Confidence score (0–100):**
 
-PM runs every 15 minutes while a position is open. Each cycle does two things independently: DCA grid management and (conditionally) TP recalibration.
-
-### DCA Grid Management (every PM cycle)
-
-Gemini receives the full position state, live market indicators, and orderbook imbalance. It returns one of three verdicts plus **structural zone anchors** (not exact prices):
-
-| Verdict | Action |
+| Check | Points |
 |---|---|
-| `HOLD` | Grid is appropriately placed. No changes. |
-| `REPLACE_GRID` | Grid is stale. Gemini provides `dca_zones` (demand/supply anchors) and `tp_zones` (exit anchors). Python converts these to validated, sized, spaced orders. |
-| `CRITICAL_EXIT` | Acute danger. All orders cancelled, position closed immediately via market order. |
+| ADX 15m > 25 | 20 (10 if 18–25) |
+| RSI aligned with direction | 20 (10 partial) |
+| EMA9 > EMA21 (LONG) or < (SHORT) | 15 |
+| Price on correct side of VWAP | 15 |
+| Volume spike > 1.5× | 15 (8 if 1.2–1.5×) |
+| BB squeeze intensity > 0.3 | 10 (5 if 0.1–0.3) |
+| 1h EMA stack aligned | 5 |
 
-**Zone-to-order conversion (all in Python):**
+If estimated RR < 1.5, confidence is penalised −15 points.
+Counter-regime trades require confidence ≥ 70 instead of 55.
 
-When Gemini returns `dca_zones: [1620, 1613, 1606]` and `tp_zones: [1635, 1628, 1620]`, Python:
-
-1. Validates each zone is on the correct side of mark (below for LONG, above for SHORT). Zones on the wrong side are snapped to the minimum safe distance (`0.5× ATR` from mark).
-2. Enforces `0.4× ATR` minimum spacing between consecutive tiers.
-3. Validates each paired TP is on the profitable side of its DCA entry with a minimum `0.3× ATR` profit floor. Bad TPs are pushed to the minimum valid distance.
-4. Sizes each tier: `qty = (order_size_usd × leverage) / dca_price`, rounded to qty_step, floored at min_qty, floor-checked against the $5.1 minimum.
-5. Places the order via `exchange.place_dca_order()`.
-
-This means Gemini's zone identification quality drives placement quality — but a wrong zone number never silently passes through. Every order placed reflects a valid, exchange-ready price regardless of what Gemini returned.
-
-Total DCA allocation is capped at $25 USDT.
-
-### Hourly TP Recalibration
-
-TP management fires only when **both** conditions are met:
-
-1. At least 60 minutes have passed since the last TP run (persisted in `logs/pm_state.json` — survives restarts)
-2. Position notional ≥ 2 × (`order_size_usd` × leverage) — meaning at least one DCA has filled
-
-When it fires, Gemini receives the full position state and existing TPs, then returns:
-- `HOLD` — leave TPs untouched
-- `REPLACE` with `tp_target_zones` — structural levels where price is expected to stall
-
-Python converts target zones to orders with the same validation pipeline: direction guard, minimum profit floor, staircase de-duplication, qty sizing, and tick_size rounding.
-
-When a position is only one unit (no DCAs filled), TP management is skipped entirely — the embedded partial TP on the entry order is sufficient.
+**Carried forward to `decision.json`:** instrument info (min_qty, qty_step, max_leverage) fetched once here is written into the decision so `order.py` doesn't need to fetch it again for the same symbol.
 
 ---
 
-## Order Types
+## Order placement (order.py)
 
-| Order | Type | Notes |
-|---|---|---|
-| Entry | Always Limit | At Gemini-calculated entry price |
-| Entry embedded TP | `TP_ORDER_TYPE` | Partial, attached to the entry order |
-| DCA tier entry | Always Limit | Python-validated price from Gemini zone anchor |
-| DCA embedded TP | `TP_ORDER_TYPE` | Partial, Python-validated, min-profit enforced |
-| Standalone TP (hourly) | `TP_ORDER_TYPE` | reduceOnly, Python-validated from zone anchors |
-| Emergency exit | Always Market | Never toggled — speed is the priority |
-
-`TP_ORDER_TYPE` in `config.py` controls all TP order types simultaneously:
-- `"Limit"` — passive fill at target price, avoids slippage (default)
-- `"Market"` — immediate fill when triggered, guarantees exit
+1. Snapshots wallet equity → `cycle_start_balance` (the reference for the cycle stop guard)
+2. Syncs leverage to Bybit
+3. Reuses instrument filters (min_qty, qty_step, tick_size) from `decision.json` if the selector already fetched them; falls back to a fresh fetch only if missing
+4. Calculates quantity: `qty = (order_size_usd × leverage) / entry`, rounded and floored
+5. Places entry limit order with embedded partial TP
+6. Writes `last_order.json` including `cycle_start_balance`
 
 ---
 
-## Logs and Artifacts
+## Position management (pm.py)
 
-All files are in the `logs/` folder. Never edit manually.
+Runs every 15 minutes while a position is open.
 
-| File | Contents |
-|---|---|
-| `screener_output.json` | Top 5 candidates from the latest screener run with full indicator data |
-| `gemini_decision.json` | AI trade thesis, confidence, entry, TP, leverage/margin, realized RoM, estimated RR, `counter_regime` flag |
-| `last_order.json` | Receipt of the most recent entry order including order ID and quantity |
-| `gate_skip_log.csv` | Every coin that failed a screener gate with the reason |
-| `pm_history.csv` | Audit trail of all PM actions: zone anchors, placed prices, DCA deployments, TP placements, emergency exits |
-| `pm_state.json` | Persisted PM state — stores `last_tp_run` timestamp for hourly TP cadence |
-| `pnl_history.json` | Last 50 closed trades with timestamps, entry prices, and realized PnL |
+### Cycle stop guard (runs first, every PM cycle)
+
+```python
+drop_pct = (cycle_start_balance - current_equity) / cycle_start_balance × 100
+if drop_pct >= CYCLE_STOP_PCT:
+    cancel all orders → market close → log cycle
+```
+
+`current_equity` is `total_wallet_balance` from Bybit — includes unrealised PnL in real time.
+
+### DCA grid (every PM cycle after stop check)
+
+**HOLD vs REPLACE decision:**
+- REPLACE if mark price has moved ≥ `1.0× ATR` from where tiers were last placed
+- REPLACE if grid is older than 4 hours
+- REPLACE if no DCA orders are open
+- HOLD otherwise
+
+**When replacing:**
+1. Cancel all existing DCA orders
+2. Find zone anchors from `swing_levels()` — lows below mark for LONG, highs above for SHORT
+3. Fill remaining tiers with ATR multiples if fewer swing levels than `MAX_DCA_TIERS`
+4. Enforce minimum spacing between tiers and minimum distance from mark
+5. For each DCA price, find nearest structural exit with ≥ `0.3× ATR` profit floor
+6. Place each tier with its paired TP
+
+### Hourly TP recalibration
+
+Fires when ≥ 60 minutes since last run AND position notional ≥ 2 units. Replaces standalone reduce-only TP orders with fresh structural levels.
+
+---
+
+## Logs and artifacts
+
+| File | Written by | Read by | Contents |
+|---|---|---|---|
+| `screener_output.json` | screener | selector | Top 5 coins with full indicator snapshot, including raw candles — reused by the selector instead of being re-fetched |
+| `decision.json` | selector | order, pm | Trade decision: symbol, direction, entry, safe TP, raw TP, RoM, confidence, verdict, instrument info (reused by order.py) |
+| `last_order.json` | order | pm | Order receipt + `cycle_start_balance` |
+| `gate_skip_log.csv` | screener | — | Every coin rejected at each gate |
+| `pm_history.csv` | pm | — | Every PM action: DCA placements, TP recals, exits |
+| `pm_state.json` | pm | pm | Persisted state: last grid price, grid age, last TP run |
+| `cycle_log.csv` | pm | dashboard | Per-cycle: start balance, end balance, PnL USD, PnL %, outcome |
+
+**Key metric to watch:** In `cycle_log.csv`, the ratio of `TP_HIT` to `CYCLE_STOP` outcomes is your primary signal of entry quality. A healthy bot sees `CYCLE_STOP` rarely.
+
+---
+
+## Gemini API
+
+`core/gemini.py` is kept intact and unused. Credentials in `config.py` are optional. The module is available for future optional integrations.
 
 ---
 
 ## Dashboard
 
-A Flask-based performance dashboard is included in `dash/`. It reads closed-trade history from a local SQLite database (`logs/pnl.db`), fetches your live wallet balance from Bybit, and renders an interactive UI with an equity curve, compounding projection, trade stats, and Long/Short breakdown.
-
-### Install dashboard dependency
-
-```bash
-pip install flask
-```
-
-### Run
-
-Always launch from the **project root**:
-
 ```bash
 python3 dash/app.py
 ```
 
-Open `http://localhost:5000` in your browser.
-
-The dashboard is **read-only** — it never touches bot state, orders, or positions. Use the **↻** button in the header to pull new trades from Bybit and refresh stats in one click.
-
-> On a remote VPS, use SSH port-forwarding (`ssh -L 5000:localhost:5000 user@host`) rather than exposing the port publicly — there is no authentication layer.
-
-See [`dash/README.md`](dash/README.md) for architecture details, the database schema, and seeding instructions.
-
----
-
-## Changelog
-
-### v1.1 — AI/Python Responsibility Refactor
-
-**Problem:** Gemini prompts were asking the LLM to simultaneously make structural judgments (its strength) and perform arithmetic (its weakness). The result was prompts asking for RoM calculations, exact DCA entry prices, and precise TP prices — outputs that were then immediately re-validated and overwritten by Python anyway.
-
-**Changes made:**
-
-**`flow/gemini_screen.py`**
-
-- Added `prerank_coins()`: normalises all candidate signals to relative rankings (`#1/5`, `#2/5`, etc.) before the Step 1 prompt. Gemini compares rank labels instead of raw floats. Funding rate is labelled semantically (e.g. "negative — fights LONG").
-- Step 2 prompt now asks for entry, TP, and confidence **only**. RoM, price move %, and RR ratio are removed from the requested JSON schema and computed entirely in Python post-response.
-- Added regime-aware confidence threshold: counter-regime trades (LONG in BEARISH, SHORT in BULLISH) require confidence ≥ 75 instead of ≥ 60. Surfaced in output and persisted in `gemini_decision.json` as `counter_regime`.
-- Added estimated RR check: if `abs(tp - entry) / atr_15m < MIN_RR`, confidence is penalised 15 points before the threshold is applied.
-- `gemini_decision.json` now includes `estimated_rr` and `counter_regime` fields.
-
-**`flow/pm.py`**
-
-- Grid prompt now requests `dca_zones` and `tp_zones` (structural zone anchors) instead of `entry_price`/`paired_tp` per tier. Gemini identifies demand/supply levels; Python places orders.
-- Added `_build_dca_price()`: converts a zone anchor to a validated DCA price. Enforces direction (below mark for LONG, above for SHORT), minimum ATR distance from mark, and minimum ATR spacing between tiers.
-- Added `_build_tp_price()`: converts a TP zone anchor to a validated TP price. Enforces profitable direction vs DCA entry and a minimum profit floor of `0.3× ATR` per tier. A TP zone on the wrong side is pushed to the minimum valid distance rather than silently skipped.
-- TP recalibration prompt now requests `tp_target_zones` (structural anchors) instead of exact prices. Zone-to-order conversion uses the same validation pipeline: direction guard, minimum profit, staircase de-duplication, qty sizing, rounding.
-- Added `DCA_TIER_SPACING_ATR = 0.4` constant: explicit minimum spacing between consecutive DCA tiers (prevents clustering).
-- Added `MIN_TP_PROFIT_ATR = 0.3` constant: minimum TP profit distance from DCA entry in ATR units (prevents near-breakeven TPs).
-- `pm_history.csv` now logs the original zone anchor alongside the placed price for auditability.
+Opens at `http://localhost:5000`. Read-only — never touches positions or orders.
 
 ---
 
 ## Disclaimer
 
-- **No Stop-Loss** — This strategy relies on AI-managed DCA to exit drawdowns. A sudden, sustained adverse move can result in liquidation.
-- **High Leverage** — Up to 100x. Always keep `ORDER_SIZE_PCT` at 0.25 or below.
-- **AI Dependency** — Gemini rate limits or outages will stall decisions. Exponential backoff is implemented but prolonged outages pause the loop.
-- **Test First** — Always run on Bybit Testnet (`TESTNET = True`) before going live.
-
-**Trade at your own risk. Never deploy funds you cannot afford to lose.**
+No stop-loss on individual trades. The DCA rescue grid and cycle stop guard are the only risk controls. A sudden sustained move can trigger the cycle stop or, in extreme cases, approach account depletion before the PM runs. Always test on Testnet first. Never deploy funds you cannot afford to lose.

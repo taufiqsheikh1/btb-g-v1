@@ -3,7 +3,7 @@ analysis.py — Shared market snapshot builder.
 
 Fetches candles for a symbol across all relevant timeframes and computes
 the full suite of technical indicators used by both the screener (for
-scoring) and gemini_screen (for AI decision-making).
+scoring) and selector (for trade selection).
 
 Usage:
     from analysis import build_snapshot
@@ -27,7 +27,7 @@ def build_snapshot(symbol, c15=None):
     Returns None for any indicator that can't be computed from available data.
 
     Keys returned:
-        close, rsi_15m, rsi_1h,
+        close, open_15m, rsi_15m, rsi_1h,
         ema9_15m, ema21_15m, ema20_1h, ema50_1h,
         atr_15m, atr_pct,
         vwap_15m, above_vwap,
@@ -36,7 +36,7 @@ def build_snapshot(symbol, c15=None):
         vol_spike,
         swing_highs, swing_lows,
         adx_15m, adx_1h, adx_5m,
-        candles_15m   ← raw candle list, used by gemini_screen for prompt context
+        candles_15m   ← raw candle list (15m OHLCV, used by pm for indicator context)
     """
     # ── 15m — primary timeframe ───────────────────────────────────────────────
     if c15 is None:
@@ -44,6 +44,7 @@ def build_snapshot(symbol, c15=None):
         time.sleep(0.2)
     closes_15 = [c["close"] for c in c15]
     close     = closes_15[-1]
+    open_15   = c15[-1]["open"]
 
     # ── 1h — trend confirmation ───────────────────────────────────────────────
     c1h       = exchange.get_klines(symbol, "60", limit=100)
@@ -86,6 +87,7 @@ def build_snapshot(symbol, c15=None):
     return {
         # Price
         "close":                close,
+        "open_15m":             open_15,
         # RSI
         "rsi_15m":              rsi_15,
         "rsi_1h":               rsi_1h,
@@ -113,6 +115,6 @@ def build_snapshot(symbol, c15=None):
         # Structure
         "swing_highs":          s_highs,
         "swing_lows":           s_lows,
-        # Raw candles (used by gemini_screen for prompt context)
+        # Raw candles (15m OHLCV — used by pm for indicator refresh)
         "candles_15m":          c15,
     }

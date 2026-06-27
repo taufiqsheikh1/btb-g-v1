@@ -1,22 +1,60 @@
-# config.py — API credentials and trading settings
-# Never commit this file to version control!
+# config.py — credentials and trading settings
+# Copy this file to config.py, fill in your values, and never commit config.py.
 
-# Bybit API
+# ── Bybit API ─────────────────────────────────────────────────────────────────
 BYBIT_API_KEY    = "xxx"
 BYBIT_API_SECRET = "xxx"
 
-# Google Gemini API
+# ── Google Gemini API (reserved for future integrations — not used in trading) ─
 GEMINI_API_KEY = "xxx"
-GEMINI_MODEL   = "gemini-3.1-flash-lite"  # Change here to update all modules at once
+GEMINI_MODEL   = "gemini-2.0-flash-lite"
 
-# Trading settings
-LEVERAGE        = 25     # Fallback leverage (Gemini sets this dynamically)
-ORDER_SIZE_PCT  = 0.25   # Margin per trade as % of wallet balance (e.g. 0.25 = 0.25%)
+# ── Position sizing ───────────────────────────────────────────────────────────
+ORDER_SIZE_PCT  = 0.25   # Margin per trade as % of wallet balance (0.25 = 0.25%)
+                         # Keep this low — free margin is needed for DCA rescue tiers.
 
-# Testnet mode — set True for paper trading, False for live
-TESTNET = True
+# ── Profitability gate ────────────────────────────────────────────────────────
+MIN_ROM_PCT     = 20.0   # Minimum return-on-margin % (after TP safety pullback) to enter.
+                         # If the trade can't return at least this much, skip it.
 
-# Partial TP order type — controls how all take-profit orders are placed
-# "Limit"  → passive fill at the target price (default, avoids slippage)
-# "Market" → immediate fill when triggered (guarantees exit, accepts slippage)
-TP_ORDER_TYPE  = "Limit"
+# ── Dynamic leverage target ───────────────────────────────────────────────────
+ROM_TARGET_PCT  = 35.0   # Leverage is solved per trade so the safe-TP move returns
+                         # exactly this % on margin (clamped to the symbol's max
+                         # leverage). Pick a value in the 30-40% band — the trade
+                         # is skipped if MIN_ROM_PCT can't be reached even at max
+                         # leverage, so ROM_TARGET_PCT should sit above MIN_ROM_PCT.
+
+# ── Pair blacklist ────────────────────────────────────────────────────────────
+BLACKLISTED_PAIRS = ["BTCUSDT"]
+                         # Pairs that are never selected as a trade candidate.
+                         # BTC's minimum order size is too large for this bot's
+                         # micro position sizing — it's still used for regime
+                         # analysis (BULLISH/BEARISH/CHOPPY), just never traded.
+
+# ── CHOPPY regime handling ────────────────────────────────────────────────────
+SKIP_CHOPPY_REGIME = False
+                         # If True, skip the cycle entirely when BTC regime is
+                         # CHOPPY instead of falling back to orderbook imbalance
+                         # for direction. CHOPPY entries tend to be the lowest
+                         # quality — enable this to trade only BULLISH/BEARISH
+                         # regimes at the cost of fewer trades.
+
+# ── TP safety pullback ────────────────────────────────────────────────────────
+TP_PULLBACK_PCT = 15.0   # Pull the TP this % closer to entry before checking MIN_ROM_PCT.
+                         # e.g. if structural TP is 1.0% away, actual TP = 0.85% away.
+                         # Protects against not quite reaching the level before reversal.
+
+# ── Cycle stop-loss ───────────────────────────────────────────────────────────
+CYCLE_STOP_PCT  = 5.0    # Exit the entire position via market order if wallet equity
+                         # drops this % below the balance recorded at cycle start.
+                         # Measured on total account size, not position size.
+
+# ── DCA rescue grid ───────────────────────────────────────────────────────────
+MAX_DCA_TIERS   = 3      # Maximum rescue DCA tiers to deploy below/above entry.
+MAX_DCA_BUDGET  = 25.0   # Hard cap on total USD allocated to DCA tiers this cycle.
+
+# ── Order settings ────────────────────────────────────────────────────────────
+TP_ORDER_TYPE   = "Limit"   # "Limit" (passive, no slippage) or "Market" (immediate fill)
+
+# ── Testnet ───────────────────────────────────────────────────────────────────
+TESTNET         = True   # True = paper trading on Bybit Testnet. False = live.

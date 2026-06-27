@@ -1,0 +1,576 @@
+"""
+selector.py — Algo trade selector.
+
+Reads screener output, picks the best coin and direction using pure
+deterministic logic, runs a battery of entry-quality gates, sizes
+leverage to a fixed return-on-margin target, and writes decision.json
+for order.py to consume.
+
+No AI calls. No redundant exchange calls — this module reuses the
+indicator snapshot the screener already computed for the winning coin
+(same cycle, seconds old) instead of re-fetching candles. The only new
+calls made here are: wallet balance, instrument info (once — its result
+is carried forward in decision.json so order.py doesn't re-fetch it),
+and a single orderbook call for direction when BTC regime is CHOPPY.
+
+Decision logic:
+  Coin       : top composite score from screener (already ranked, with
+               blacklisted pairs excluded at the screener pre-filter)
+  Direction  : BTC regime → BULLISH=LONG, BEARISH=SHORT,
+               CHOPPY=orderbook imbalance tiebreak (or skipped entirely
+               if SKIP_CHOPPY_REGIME is on)
+  Entry      : current close (from the screener's snapshot)
+  Raw TP     : nearest swing high/low beyond MIN_TP_ATR_MULT x ATR,
+               falling back to BB band then 1.2x ATR
+  Safe TP    : raw TP pulled TP_PULLBACK_PCT % closer to entry
+               (protects against price reversing just before the level)
+  Leverage   : solved to hit ROM_TARGET_PCT exactly on the safe-TP move,
+               clamped to the symbol's max leverage
+  Gates      : candle-body extension, RSI extreme, required volume spike,
+               VWAP proximity, structural-level proximity, RoM floor,
+               confidence floor -- any failure is a hard SKIP
+  Confidence : 0-100 from 7 indicator alignment checks
+
+Run standalone:
+    python3 -m flow.selector
+"""
+
+import json
+import math
+from datetime import datetime, timezone
+import config
+from core import exchange
+from paths import SCREENER_OUTPUT, DECISION
+
+# ── CONSTANTS ──────────────────────────────────────────────────────────────────
+
+MIN_TP_ATR_MULT  = 0.8    # Raw TP must be at least this many ATRs from entry
+MIN_RR           = 1.5    # Raw TP / ATR floor before confidence penalty
+MIN_CONFIDENCE   = 55      # Confidence floor for normal (regime-aligned) trades
+MIN_CONF_COUNTER = 70      # Confidence floor when direction fights BTC macro
+MIN_ORDER_VALUE  = 5.1     # Bybit minimum notional per order in USD
+
+# Entry-quality gate thresholds (see core/selector plan)
+CANDLE_BODY_ATR_MULT  = 0.7    # Skip if current candle body already this many ATRs deep
+RSI_OVERBOUGHT        = 72     # Skip LONG if RSI above this
+RSI_OVERSOLD          = 28     # Skip SHORT if RSI below this
+MIN_VOL_SPIKE         = 1.3    # Hard floor -- below this, volume doesn't confirm the move
+VWAP_PROXIMITY_ATR    = 0.5    # Entry must be within this many ATRs of VWAP
+STRUCT_PROXIMITY_ATR  = 0.4    # Entry must be within this many ATRs of a swing level
+
+# Read from config with safe fallbacks
+TP_PULLBACK_PCT     = float(getattr(config, "TP_PULLBACK_PCT",     15.0))
+MIN_ROM_PCT         = float(getattr(config, "MIN_ROM_PCT",         20.0))
+ROM_TARGET_PCT      = float(getattr(config, "ROM_TARGET_PCT",      35.0))
+SKIP_CHOPPY_REGIME  = bool(getattr(config, "SKIP_CHOPPY_REGIME",   False))
+BLACKLISTED_PAIRS   = set(getattr(config, "BLACKLISTED_PAIRS",     ["BTCUSDT"]))
+
+
+# ── DIRECTION ──────────────────────────────────────────────────────────────────
+
+def _ob_direction(symbol):
+    """Single orderbook call → LONG / SHORT / None (neutral)."""
+    try:
+        ob      = exchange.get_orderbook(symbol, limit=10)
+        bid_vol = sum(float(b[1]) for b in ob.get("b", []))
+        ask_vol = sum(float(a[1]) for a in ob.get("a", []))
+        total   = bid_vol + ask_vol
+        if total == 0:
+            return None
+        ratio = bid_vol / total
+        if ratio > 0.54:
+            return "LONG"
+        if ratio < 0.46:
+            return "SHORT"
+        return None
+    except Exception:
+        return None
+
+
+def resolve_direction(regime, symbol):
+    """
+    Returns (direction, source_note) or (None, note) if CHOPPY trading is
+    disabled via config.
+    BULLISH → LONG, BEARISH → SHORT, CHOPPY → orderbook or default LONG.
+    """
+    if regime == "BULLISH":
+        return "LONG",  "BTC regime BULLISH"
+    if regime == "BEARISH":
+        return "SHORT", "BTC regime BEARISH"
+    if SKIP_CHOPPY_REGIME:
+        return None, "BTC regime CHOPPY -- skipped (SKIP_CHOPPY_REGIME enabled)"
+    ob = _ob_direction(symbol)
+    if ob:
+        return ob, "orderbook imbalance (CHOPPY regime)"
+    return "LONG", "default (neutral OB in CHOPPY regime)"
+
+
+# ── ENTRY-QUALITY GATES ────────────────────────────────────────────────────────
+
+def check_candle_body(direction, snap, atr):
+    """
+    Gate 1 -- reject if the current (still-forming) 15m candle is already
+    a large momentum candle in the trade's direction. Buying/selling into
+    an already-extended candle means chasing a move that may be done by
+    the time the limit order fills.
+    Returns (ok, reason).
+    """
+    open_, close = snap.get("open_15m"), snap.get("close")
+    if open_ is None or not atr:
+        return True, "candle body check skipped (no open_15m/atr)"
+    body = abs(close - open_)
+    if direction == "LONG" and close > open_ and body > atr * CANDLE_BODY_ATR_MULT:
+        return False, f"current candle already extended {round(body/atr,2)}x ATR in LONG direction"
+    if direction == "SHORT" and close < open_ and body > atr * CANDLE_BODY_ATR_MULT:
+        return False, f"current candle already extended {round(body/atr,2)}x ATR in SHORT direction"
+    return True, "candle body ok"
+
+
+def check_rsi_extreme(direction, snap):
+    """Gate 3 -- reject entries at RSI extremes (statistically likely to pause/reverse)."""
+    rsi = snap.get("rsi_15m")
+    if rsi is None:
+        return True, "RSI unavailable -- check skipped"
+    if direction == "LONG" and rsi > RSI_OVERBOUGHT:
+        return False, f"RSI {rsi} overbought (> {RSI_OVERBOUGHT})"
+    if direction == "SHORT" and rsi < RSI_OVERSOLD:
+        return False, f"RSI {rsi} oversold (< {RSI_OVERSOLD})"
+    return True, f"RSI {rsi} ok"
+
+
+def check_volume_spike(snap):
+    """Gate 6 -- require real participation behind the move, not just a score bonus."""
+    vol = snap.get("vol_spike")
+    if vol is None:
+        return True, "volume spike unavailable -- check skipped"
+    if vol < MIN_VOL_SPIKE:
+        return False, f"volume spike {vol}x below required {MIN_VOL_SPIKE}x"
+    return True, f"volume spike {vol}x ok"
+
+
+def check_vwap_proximity(direction, entry, snap, atr):
+    """
+    Gate 2 -- reject if price is far from VWAP. Entries far from VWAP tend
+    to be momentum chases that mean-revert before continuing.
+    """
+    vwap = snap.get("vwap_15m")
+    if not vwap or not atr:
+        return True, "VWAP proximity check skipped (no vwap/atr)"
+    dist_atr = abs(entry - vwap) / atr
+    if direction == "LONG" and entry > vwap and dist_atr > VWAP_PROXIMITY_ATR:
+        return False, f"entry {round(dist_atr,2)}x ATR above VWAP -- momentum chase"
+    if direction == "SHORT" and entry < vwap and dist_atr > VWAP_PROXIMITY_ATR:
+        return False, f"entry {round(dist_atr,2)}x ATR below VWAP -- momentum chase"
+    return True, f"entry {round(dist_atr,2)}x ATR from VWAP ok"
+
+
+def check_structural_proximity(direction, entry, snap, atr):
+    """
+    Gate 5 -- reject if entry isn't anchored near a swing level. An entry
+    sitting in open air between two levels lacks a structural reason to
+    hold or continue.
+    """
+    if not atr:
+        return True, "structural proximity check skipped (no atr)"
+    levels = snap.get("swing_lows", []) if direction == "LONG" else snap.get("swing_highs", [])
+    if not levels:
+        return True, "no swing levels available -- check skipped"
+    nearest = min(levels, key=lambda l: abs(entry - l))
+    dist_atr = abs(entry - nearest) / atr
+    if dist_atr > STRUCT_PROXIMITY_ATR:
+        return False, (
+            f"entry {round(dist_atr,2)}x ATR from nearest "
+            f"{'swing low' if direction == 'LONG' else 'swing high'} -- no structural anchor"
+        )
+    return True, f"entry {round(dist_atr,2)}x ATR from structure ok"
+
+
+# ── TP SELECTION ───────────────────────────────────────────────────────────────
+
+def _above(price, levels, min_dist):
+    """Nearest level strictly above price + min_dist."""
+    c = [l for l in levels if l > price + min_dist]
+    return min(c) if c else None
+
+def _below(price, levels, min_dist):
+    """Nearest level strictly below price - min_dist."""
+    c = [l for l in levels if l < price - min_dist]
+    return max(c) if c else None
+
+
+def select_raw_tp(entry, direction, snap):
+    """
+    Returns (raw_tp, source_label).
+    Priority: swing level → BB band → 1.2x ATR fallback.
+    """
+    atr      = snap.get("atr_15m") or (entry * 0.005)
+    min_dist = atr * MIN_TP_ATR_MULT
+
+    if direction == "LONG":
+        tp = _above(entry, snap.get("swing_highs", []), min_dist)
+        if tp:
+            return tp, f"swing high {tp}"
+        bb = snap.get("bb_upper")
+        if bb and bb > entry + min_dist:
+            return bb, f"BB upper {bb}"
+        tp = round(entry + atr * 1.2, 8)
+        return tp, f"ATR x1.2 fallback"
+    else:
+        tp = _below(entry, snap.get("swing_lows", []), min_dist)
+        if tp:
+            return tp, f"swing low {tp}"
+        bb = snap.get("bb_lower")
+        if bb and bb < entry - min_dist:
+            return bb, f"BB lower {bb}"
+        tp = round(entry - atr * 1.2, 8)
+        return tp, f"ATR x1.2 fallback"
+
+
+def apply_tp_pullback(entry, raw_tp, direction):
+    """
+    Pull the TP TP_PULLBACK_PCT % of the way back toward entry.
+    This gives price room to reverse slightly before the structural level
+    without the trade missing its exit.
+
+    Example: entry=1000, raw_tp=1020 (2% move), pullback=15%
+      safe_tp = 1020 - (1020-1000) x 0.15 = 1020 - 3 = 1017
+    """
+    move  = abs(raw_tp - entry)
+    pull  = move * (TP_PULLBACK_PCT / 100.0)
+    if direction == "LONG":
+        return round(entry + move - pull, 8)
+    else:
+        return round(entry - move + pull, 8)
+
+
+# ── CONFIDENCE ─────────────────────────────────────────────────────────────────
+
+def score_confidence(direction, snap):
+    """
+    0-100 from 7 indicator alignment checks.
+
+    Points:
+      ADX 15m > 25          20 pts  (10 pts if 18-25)
+      RSI momentum aligned  20 pts  (10 pts partial)
+      EMA9/21 stack         15 pts
+      Price vs VWAP         15 pts
+      Volume spike > 1.5x   15 pts  (8 pts if 1.2-1.5x)
+      BB squeeze > 0.3      10 pts  (5 pts if 0.1-0.3)
+      1h EMA stack           5 pts
+    Max = 100
+    """
+    s = 0
+
+    adx = snap.get("adx_15m")
+    if adx and adx > 25:   s += 20
+    elif adx and adx > 18: s += 10
+
+    rsi = snap.get("rsi_15m")
+    if rsi:
+        if   direction == "LONG"  and rsi > 50: s += 20
+        elif direction == "SHORT" and rsi < 50: s += 20
+        elif direction == "LONG"  and rsi > 45: s += 10
+        elif direction == "SHORT" and rsi < 55: s += 10
+
+    e9  = snap.get("ema9_15m")
+    e21 = snap.get("ema21_15m")
+    if e9 and e21:
+        if   direction == "LONG"  and e9 > e21: s += 15
+        elif direction == "SHORT" and e9 < e21: s += 15
+
+    above = snap.get("above_vwap")
+    if above is not None:
+        if   direction == "LONG"  and above:     s += 15
+        elif direction == "SHORT" and not above: s += 15
+
+    vol = snap.get("vol_spike")
+    if vol and vol > 1.5:   s += 15
+    elif vol and vol > 1.2: s += 8
+
+    bbi = snap.get("bb_squeeze_intensity", 0)
+    if bbi > 0.3:   s += 10
+    elif bbi > 0.1: s += 5
+
+    e20h = snap.get("ema20_1h")
+    e50h = snap.get("ema50_1h")
+    if e20h and e50h:
+        if   direction == "LONG"  and e20h > e50h: s += 5
+        elif direction == "SHORT" and e20h < e50h: s += 5
+
+    return min(s, 100)
+
+
+# ── LEVERAGE + MARGIN ──────────────────────────────────────────────────────────
+
+def resolve_leverage(move_pct, max_leverage, order_size_usd):
+    """
+    Solve leverage to hit ROM_TARGET_PCT on the anticipated safe-TP move.
+
+      leverage = ROM_TARGET_PCT / (move_pct x 100)
+
+    Smaller moves need more leverage to be worth the same return; larger
+    moves need less. Clamped to [1, symbol max leverage]. Also bumped up
+    if needed so order notional clears Bybit's minimum.
+
+    Returns (leverage, achieved_rom_pct, clamped_low, clamped_high).
+    """
+    if move_pct <= 0:
+        return 1, 0.0, False, False
+
+    raw_leverage = ROM_TARGET_PCT / (move_pct * 100)
+
+    # Ensure notional clears the exchange minimum regardless of target ROM.
+    min_needed_for_notional = math.ceil(MIN_ORDER_VALUE / order_size_usd) if order_size_usd > 0 else 1
+
+    leverage = max(raw_leverage, min_needed_for_notional)
+
+    clamped_low  = leverage < 1
+    leverage     = max(leverage, 1)
+    clamped_high = leverage > max_leverage
+    leverage     = min(leverage, max_leverage)
+
+    leverage = int(math.floor(leverage)) if leverage >= 1 else 1
+    leverage = max(leverage, 1)
+
+    achieved_rom = round(move_pct * leverage * 100, 2)
+    return leverage, achieved_rom, clamped_low, clamped_high
+
+
+def resolve_margin_override(leverage, order_size_usd, wallet_balance):
+    """
+    If even at the (possibly clamped) leverage the order value is still
+    below Bybit's minimum notional, raise margin to compensate.
+    Returns (order_size_usd, was_overridden).
+    """
+    order_value = leverage * order_size_usd
+    if order_value >= MIN_ORDER_VALUE:
+        return order_size_usd, False
+
+    new_margin = round(MIN_ORDER_VALUE / leverage, 4)
+    pct = round(new_margin / wallet_balance * 100, 4) if wallet_balance > 0 else 0
+    print(f"    ⚠️  Order value ${round(order_value,2)} below ${MIN_ORDER_VALUE} minimum at "
+          f"{leverage}x. Raising margin to ${new_margin} ({pct}% of balance).")
+    return new_margin, True
+
+
+# ── MAIN ───────────────────────────────────────────────────────────────────────
+
+def run():
+    # ── Load screener output ───────────────────────────────────────────────────────
+    try:
+        with open(SCREENER_OUTPUT) as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        print("❌  screener_output.json not found. Run the screener first.")
+        return None
+
+    btc    = data["btc"]
+    coins  = data["coins"]
+    regime = btc["regime"]
+
+    if not coins:
+        reason = "Screener returned no candidates."
+        print(f"⛔  {reason}")
+        _write_skip(None, None, None, None, None, None, reason)
+        return None
+
+    # ── Coin: top screener score (blacklist already excluded upstream, but ─────────
+    # guard here too in case screener_output.json is stale/hand-edited) ────────────
+    coins = [c for c in coins if c["symbol"] not in BLACKLISTED_PAIRS]
+    if not coins:
+        reason = "All screener candidates are blacklisted pairs."
+        print(f"⛔  {reason}")
+        _write_skip(None, None, None, None, None, None, reason)
+        return None
+
+    best   = coins[0]
+    symbol = best["symbol"]
+    print(f"✅  Coin: {symbol}  (score {best['score']})")
+    print(f"    ADX15={best.get('adx_15m')}  RSI={best.get('rsi_15m')}  "
+          f"Vol={best.get('vol_spike')}  BBsqz={best.get('bb_squeeze_intensity')}")
+
+    # ── Direction ──────────────────────────────────────────────────────────────────
+    direction, dir_src = resolve_direction(regime, symbol)
+    if direction is None:
+        print(f"⛔  {dir_src}")
+        _write_skip(symbol, None, best.get("close"), None, None, None, dir_src)
+        return None
+
+    counter_regime = (
+        (regime == "BEARISH" and direction == "LONG") or
+        (regime == "BULLISH" and direction == "SHORT")
+    )
+    print(f"✅  Direction: {direction}  ({dir_src})")
+    if counter_regime:
+        print(f"    ⚠️  Counter-regime trade -- confidence threshold raised to {MIN_CONF_COUNTER}.")
+
+    # ── Snapshot — reuse screener data, no re-fetch ─────────────────────────────────
+    # `best` already carries the full indicator snapshot computed by the
+    # screener for this exact coin, seconds ago. Re-fetching here would be a
+    # duplicate set of kline/orderbook calls for no benefit.
+    snap  = best
+    entry = snap["close"]
+    atr   = snap.get("atr_15m") or (entry * 0.005)
+
+    # ── Entry-quality gates ────────────────────────────────────────────────────────
+    gates = [
+        ("candle body",          check_candle_body(direction, snap, atr)),
+        ("RSI extreme",          check_rsi_extreme(direction, snap)),
+        ("volume spike",         check_volume_spike(snap)),
+        ("VWAP proximity",       check_vwap_proximity(direction, entry, snap, atr)),
+        ("structural proximity", check_structural_proximity(direction, entry, snap, atr)),
+    ]
+    print(f"\n🚦  Entry-quality gates:")
+    for name, (ok, reason) in gates:
+        print(f"    {'✅' if ok else '⛔'}  {name}: {reason}")
+        if not ok:
+            _write_skip(symbol, direction, entry, None, None, None, f"{name} gate failed -- {reason}")
+            return None
+
+    # ── Raw TP ─────────────────────────────────────────────────────────────────────
+    raw_tp, tp_src = select_raw_tp(entry, direction, snap)
+
+    # Direction guard
+    if not ((direction == "LONG" and raw_tp > entry) or
+            (direction == "SHORT" and raw_tp < entry)):
+        raw_tp = round(entry + atr * 1.2 if direction == "LONG" else entry - atr * 1.2, 8)
+        tp_src = "ATR x1.2 (direction guard fallback)"
+        print(f"    ⚠️  Raw TP direction invalid -- fallback: {raw_tp}")
+
+    # ── Safe TP (pull back from structural level) ──────────────────────────────────
+    safe_tp  = apply_tp_pullback(entry, raw_tp, direction)
+    pull_usd = abs(raw_tp - safe_tp)
+    print(f"\n📐  Raw TP : {raw_tp}  ({tp_src})")
+    print(f"    Safe TP: {safe_tp}  ({TP_PULLBACK_PCT}% pullback = {round(pull_usd, 6)} away from level)")
+
+    move_pct = abs(safe_tp - entry) / entry
+    est_rr   = round(abs(safe_tp - entry) / atr, 2) if atr else 0
+
+    # ── Wallet + sizing ────────────────────────────────────────────────────────────
+    size_pct       = float(getattr(config, "ORDER_SIZE_PCT", 0.25))
+    balance_info   = exchange.get_wallet_balance_usdt()
+    wallet_balance = balance_info["total_wallet_balance"]
+    order_size_usd = round(wallet_balance * size_pct / 100, 4)
+    print(f"\n💰  Wallet: ${wallet_balance}  |  Margin: ${order_size_usd} ({size_pct}%)")
+
+    # ── Instrument info (single call — carried into decision.json so ───────────────
+    # order.py does not need to fetch it again) ─────────────────────────────────────
+    instrument_info = exchange.get_instrument_info(symbol)
+    max_leverage    = instrument_info["max_leverage"]
+
+    # ── Dynamic, return-targeted leverage ──────────────────────────────────────────
+    leverage, rom_pct, clamped_low, clamped_high = resolve_leverage(
+        move_pct, max_leverage, order_size_usd
+    )
+    if clamped_high:
+        print(f"    ⚠️  Target leverage exceeds {symbol} max ({max_leverage}x) -- clamped.")
+
+    order_size_usd, overridden = resolve_margin_override(leverage, order_size_usd, wallet_balance)
+    order_value = round(leverage * order_size_usd, 2)
+
+    print(f"🧮  Leverage: {leverage}x  (target RoM {ROM_TARGET_PCT}%)  |  "
+          f"Move: {round(move_pct*100,4)}%  |  Achieved RoM: {rom_pct}%  |  "
+          f"Order value: ${order_value}" + ("  (margin overridden)" if overridden else ""))
+
+    # ── Profitability gate ─────────────────────────────────────────────────────────
+    if rom_pct < MIN_ROM_PCT:
+        reason = (
+            f"RoM {rom_pct}% at max available leverage ({leverage}x) is below "
+            f"minimum {MIN_ROM_PCT}%. Not worth the risk."
+        )
+        print(f"\n⛔  {reason}")
+        _write_skip(symbol, direction, entry, safe_tp, leverage, rom_pct, reason)
+        return None
+
+    # ── Confidence ─────────────────────────────────────────────────────────────────
+    confidence = score_confidence(direction, snap)
+    min_conf   = MIN_CONF_COUNTER if counter_regime else MIN_CONFIDENCE
+
+    if est_rr < MIN_RR:
+        print(f"    ⚠️  Est RR {est_rr}x below {MIN_RR}x floor -- penalising confidence -15.")
+        confidence = max(0, confidence - 15)
+
+    if confidence < min_conf:
+        reason = f"Confidence {confidence}/100 below threshold {min_conf}/100."
+        print(f"\n⛔  {reason}")
+        _write_skip(symbol, direction, entry, safe_tp, leverage, rom_pct, reason)
+        return None
+
+    # ── Build and write decision ───────────────────────────────────────────────────
+    decision = {
+        "timestamp":          datetime.now(timezone.utc).isoformat(),
+        "symbol":             symbol,
+        "direction":          direction,
+        "entry":              entry,
+        "tp":                 safe_tp,
+        "raw_tp":             raw_tp,
+        "tp_source":          tp_src,
+        "tp_pullback_pct":    TP_PULLBACK_PCT,
+        "sl":                 0.0,
+        "leverage":           leverage,
+        "rom_target_pct":     ROM_TARGET_PCT,
+        "leverage_clamped":   clamped_high,
+        "margin_size_usd":    order_size_usd,
+        "margin_overridden":  overridden,
+        "order_value_usd":    order_value,
+        "rom_pct":            rom_pct,
+        "move_pct":           round(move_pct * 100, 4),
+        "estimated_rr":       est_rr,
+        "confidence":         confidence,
+        "min_confidence":     min_conf,
+        "btc_regime":         regime,
+        "counter_regime":     counter_regime,
+        "screener_score":     best["score"],
+        "selection_method":   "algo",
+        "verdict":            "TRADE",
+        # Carried forward so order.py / pm.py don't re-fetch what we already have
+        "instrument_info":    instrument_info,
+        "atr_15m":            atr,
+        "swing_highs":        snap.get("swing_highs", []),
+        "swing_lows":         snap.get("swing_lows", []),
+    }
+
+    with open(DECISION, "w") as f:
+        json.dump(decision, f, indent=2)
+
+    # ── Summary ────────────────────────────────────────────────────────────────────
+    print(f"\n{'═'*54}")
+    print(f"  ✅  TRADE DECISION")
+    print(f"{'═'*54}")
+    print(f"  Symbol     : {symbol}")
+    print(f"  Direction  : {direction}  ({dir_src})")
+    print(f"  Entry      : {entry}")
+    print(f"  Raw TP     : {raw_tp}  ({tp_src})")
+    print(f"  Safe TP    : {safe_tp}  ({TP_PULLBACK_PCT}% pullback applied)")
+    print(f"  Leverage   : {leverage}x  (target RoM {ROM_TARGET_PCT}%)"
+          + ("  (margin overridden)" if overridden else ""))
+    print(f"  RoM        : {rom_pct}%  (gate: >={MIN_ROM_PCT}%)")
+    print(f"  Est RR     : {est_rr}x")
+    print(f"  Confidence : {confidence}/100  (threshold: {min_conf})")
+    if counter_regime:
+        print(f"  ⚠️  Counter-regime trade")
+    print(f"{'═'*54}")
+    print(f"\n✅  Saved → logs/decision.json\n")
+    return decision
+
+
+def _write_skip(symbol, direction, entry, tp, leverage, rom_pct, reason):
+    """Write a SKIP decision so order.py knows not to trade."""
+    decision = {
+        "timestamp":        datetime.now(timezone.utc).isoformat(),
+        "verdict":          "SKIP",
+        "reason":           reason,
+        "symbol":           symbol,
+        "direction":        direction,
+        "entry":            entry,
+        "tp":               tp,
+        "leverage":         leverage,
+        "rom_pct":          rom_pct,
+        "selection_method": "algo",
+    }
+    with open(DECISION, "w") as f:
+        json.dump(decision, f, indent=2)
+
+
+if __name__ == "__main__":
+    run()

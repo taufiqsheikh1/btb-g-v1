@@ -33,6 +33,11 @@ MAX_CHANGE_PCT          = 20.0         # Hard cut: ±20% 24h change (crash/pump)
 MIN_CHANGE_PCT          = 0.3          # Hard cut: under 0.3% = dead/ranging
 MIN_PRICE               = 0.000_01     # Hard cut: dust coins
 
+# Pairs that are never tradeable, regardless of score. BTC is used for regime
+# analysis (see get_btc_regime) but its min order size is too large for this
+# bot's micro position sizing, so it's excluded from candidate selection here.
+BLACKLISTED_PAIRS       = set(getattr(config, "BLACKLISTED_PAIRS", ["BTCUSDT"]))
+
 # Gate 1 (orderbook — called only for pre-filter survivors)
 MIN_ORDERBOOK_DEPTH     = 50_000       # $50K each side
 MAX_SPREAD_PCT          = 0.05         # 0.05% of price
@@ -168,6 +173,8 @@ def ticker_prefilter(tickers):
 
     Hard cuts (coin eliminated entirely):
       - Symbol does not end in USDT
+      - Symbol is in BLACKLISTED_PAIRS (e.g. BTCUSDT — min order size too
+        large for this bot's micro position sizing)
       - Price < MIN_PRICE (dust)
       - 24h turnover < MIN_VOLUME_24H
       - OI value < MIN_OI_VALUE
@@ -188,6 +195,8 @@ def ticker_prefilter(tickers):
     for t in tickers:
         symbol = t.get("symbol", "")
         if not symbol.endswith("USDT"):
+            continue
+        if symbol in BLACKLISTED_PAIRS:
             continue
 
         # ── Hard cuts ────────────────────────────────────────────────────────
@@ -369,6 +378,7 @@ def analyze_coin(symbol):
     return {
         "symbol":       symbol,
         "close":        snap["close"],
+        "open_15m":     snap["open_15m"],
         "score":        score,
         # Trend
         "adx_15m":      snap["adx_15m"],
@@ -396,6 +406,9 @@ def analyze_coin(symbol):
         # Structure
         "swing_highs":  snap["swing_highs"],
         "swing_lows":   snap["swing_lows"],
+        # Raw candles — carried through so selector.py can reuse this exact
+        # snapshot instead of re-fetching klines for the winning coin.
+        "candles_15m":  snap["candles_15m"],
     }, "passed"
 
 

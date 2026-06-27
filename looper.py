@@ -1,13 +1,12 @@
 """
 looper.py — Autonomous trading loop
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-Every 5 minutes:
-  - No position  → run full SGSO flow (screener → Gemini → order).
-  - Position exists → run PM only if 15 minutes have passed since last PM run,
-                      otherwise just wait for the next 5-minute tick.
 
-Timing is wall-clock aligned: sleeps until the next exact tick so cycles
-don't drift even if work takes variable time.
+Every 5 minutes (wall-clock aligned):
+  - No position  → run full pipeline: screener → selector → order
+  - Position open → run PM if 15 minutes have elapsed since last PM run
+
+Timing is wall-clock aligned (:00, :05, :10 …) so cycles never drift
+regardless of how long each stage takes.
 
 Run:
     python3 looper.py
@@ -20,143 +19,134 @@ import traceback
 from datetime import datetime, timezone
 
 from core import exchange, screener
-from flow import gemini_screen, order, pm
+from flow import selector, order, pm
 
-# ── Config ────────────────────────────────────────────────────────────────────
-CHECK_INTERVAL_SECONDS = 5 * 60    # position check + SGSO cadence
-PM_INTERVAL_SECONDS    = 15 * 60   # minimum gap between PM runs
-PM_TOLERANCE_SECONDS   = 30        # fire PM early if due within this window
+# ── Timing ────────────────────────────────────────────────────────────────────
+CHECK_INTERVAL_S = 5 * 60    # How often to check position / run pipeline
+PM_INTERVAL_S    = 15 * 60   # Minimum gap between PM runs
+PM_TOLERANCE_S   = 30        # Fire PM early if due within this window
 
 
-# ── Helpers ───────────────────────────────────────────────────────────────────
-
-def now():
+def now_str():
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
 
-def sleep_until_next_tick(interval_seconds):
+def sleep_until_next_tick(interval_s):
+    """Sleep until the next wall-clock multiple of interval_s."""
+    now   = time.time()
+    delta = interval_s - (now % interval_s)
+    if delta < 5:
+        delta += interval_s
+    wake  = now + delta
+    print(f"  ⏳  Next tick in {int(delta)}s  ({datetime.fromtimestamp(wake, tz=timezone.utc).strftime('%H:%M:%S UTC')})")
+    time.sleep(delta)
+
+
+# ── Pipeline ──────────────────────────────────────────────────────────────────
+
+def run_pipeline():
     """
-    Sleep until the next wall-clock multiple of interval_seconds.
-    e.g. with interval=300, ticks land at :00, :05, :10, :15 … regardless
-    of how long the previous cycle took.
+    Full entry pipeline: screener → selector → order.
+    Returns True if an order was placed, False otherwise.
     """
-    now_ts    = time.time()
-    next_tick = (now_ts // interval_seconds + 1) * interval_seconds
-    sleep_for = next_tick - now_ts
-    next_dt   = datetime.fromtimestamp(next_tick, tz=timezone.utc).strftime("%H:%M:%S UTC")
-    print(f"  ⏳  Sleeping {sleep_for:.0f}s → next tick at {next_dt}")
-    time.sleep(sleep_for)
+    print(f"\n{'━'*52}")
+    print(f"  🚀  NO POSITION — Running entry pipeline")
+    print(f"{'━'*52}\n")
 
-
-# ── Branch functions ──────────────────────────────────────────────────────────
-
-def run_pm():
-    print(f"\n{'═'*55}")
-    print(f"  📊  POSITION DETECTED — Launching Position Manager …")
-    print(f"{'═'*55}")
+    # 1. Screener
+    print("[1/3] 🔍  Screener …")
     try:
-        pm.execute_strategy()
-        print(f"\n  ✅  PM completed successfully.")
-    except Exception as e:
-        print(f"\n  ❌  PM error: {e}")
-        traceback.print_exc()
-
-
-def run_sgso():
-    print(f"\n{'═'*55}")
-    print(f"  🚀  NO POSITION — Starting SGSO auto-flow …")
-    print(f"{'═'*55}")
-
-    # Step 1: Screener
-    print(f"\n[1/3] 🔍  Running screener …")
-    try:
-        screener_result = screener.run()
-        if not screener_result:
-            print("  ⛔  Screener returned no candidates. Skipping cycle.")
-            return
-        print("  ✅  Screener completed.")
+        result = screener.run()
+        if not result:
+            print("  ⛔  Screener: no candidates. Skipping cycle.")
+            return False
+        coins = result.get("coins", [])
+        print(f"  ✅  Screener done — {len(coins)} candidate(s).")
     except Exception as e:
         print(f"  ❌  Screener error: {e}")
         traceback.print_exc()
-        return
+        return False
 
-    # Step 2: Gemini
-    print(f"\n[2/3] 🤖  Running Gemini screen …")
+    # 2. Selector
+    print("\n[2/3] 📐  Selector …")
     try:
-        decision = gemini_screen.run()
+        decision = selector.run()
         if not decision:
-            print("  ⛔  Gemini returned no decision. Skipping cycle.")
-            return
-        print(f"  ✅  Decision: {decision.get('symbol')} {decision.get('direction')} "
-              f"| Entry={decision.get('entry')} TP={decision.get('tp')} Lev={decision.get('leverage')}x")
+            print("  ⛔  Selector: no trade (SKIP or gate failed). Waiting.")
+            return False
+        print(f"  ✅  Decision: {decision['symbol']} {decision['direction']} "
+              f"| RoM {decision.get('rom_pct')}% | conf {decision.get('confidence')}/100")
     except Exception as e:
-        print(f"  ❌  Gemini error: {e}")
+        print(f"  ❌  Selector error: {e}")
         traceback.print_exc()
-        return
+        return False
 
-    # Step 3: Order
-    print(f"\n[3/3] 📤  Placing order …")
+    # 3. Order
+    print("\n[3/3] 📤  Placing order …")
     try:
         result = order.run(auto=True)
-        if result:
-            print(f"  ✅  Order placed: {result.get('order_id')}")
-        else:
-            print("  ⚠️  Order module returned no result (SKIP or error).")
+        if not result:
+            print("  ⛔  Order not placed.")
+            return False
+        print(f"  ✅  Order placed — {result.get('symbol')} ID:{result.get('order_id')}")
+        return True
     except Exception as e:
         print(f"  ❌  Order error: {e}")
         traceback.print_exc()
+        return False
 
 
 # ── Main loop ─────────────────────────────────────────────────────────────────
 
-def main():
-    print(f"\n{'━'*55}")
-    print(f"  🔄  LOOPER STARTED")
-    print(f"  📅  {now()}")
-    print(f"  ⏱️   Position check + SGSO  : every {CHECK_INTERVAL_SECONDS // 60} minutes")
-    print(f"  ⏱️   Position Manager (PM)  : every {PM_INTERVAL_SECONDS // 60} minutes")
-    print(f"{'━'*55}")
-    print("  Press Ctrl+C to stop.\n")
+def run():
+    print(f"\n{'═'*52}")
+    print(f"  🤖  BTB-G Algo Looper started")
+    print(f"  {now_str()}")
+    print(f"{'═'*52}")
+    print(f"  Pipeline cadence : every {CHECK_INTERVAL_S // 60} minutes")
+    print(f"  PM cadence       : every {PM_INTERVAL_S // 60} minutes (position open)")
+    print(f"  Stop             : Ctrl+C")
+    print(f"{'═'*52}\n")
 
-    cycle        = 0
-    last_pm_time = 0.0
+    last_pm_run = 0.0
 
     while True:
-        cycle += 1
-        print(f"\n{'─'*55}")
-        print(f"  ⏱️   CYCLE #{cycle} — {now()}")
-        print(f"{'─'*55}")
+        tick_start = time.time()
+        print(f"\n{'─'*52}")
+        print(f"  🕐  Tick — {now_str()}")
+        print(f"{'─'*52}")
 
-        print(f"\n  🔎  Checking for active positions …")
         try:
-            active = exchange.has_active_position()
+            has_position = exchange.has_active_position()
 
-            if active:
-                elapsed_since_pm = time.time() - last_pm_time
-                if elapsed_since_pm >= PM_INTERVAL_SECONDS - PM_TOLERANCE_SECONDS:
-                    run_pm()
-                    last_pm_time = time.time()
+            if has_position:
+                pm_elapsed = tick_start - last_pm_run
+                pm_due     = pm_elapsed >= (PM_INTERVAL_S - PM_TOLERANCE_S)
+                print(f"  📊  Position open | PM elapsed: {int(pm_elapsed)}s "
+                      f"(due at {PM_INTERVAL_S}s) → {'RUN' if pm_due else 'WAIT'}")
+
+                if pm_due:
+                    pm.execute_strategy()
+                    last_pm_run = time.time()
                 else:
-                    remaining = PM_INTERVAL_SECONDS - elapsed_since_pm
-                    print(f"    ⏸️   Position held — PM not due yet "
-                          f"({remaining:.0f}s until next PM run).")
+                    remaining = PM_INTERVAL_S - int(pm_elapsed)
+                    print(f"  ⏸️   PM not due yet — {remaining}s remaining.")
             else:
-                print(f"    ✅  No active positions — running SGSO.")
-                run_sgso()
+                print(f"  🟢  No active position.")
+                run_pipeline()
 
+        except KeyboardInterrupt:
+            raise
         except Exception as e:
-            print(f"  ❌  Position check failed: {e}")
+            print(f"\n  ⚠️  Unhandled error in tick: {e}")
             traceback.print_exc()
-            print(f"  ⚠️   Skipping cycle to protect existing positions.")
+            print("  Continuing to next tick …")
 
-        print(f"\n{'─'*55}")
-        print(f"  🕐  Cycle #{cycle} done — {now()}")
-        print(f"{'─'*55}")
-        sleep_until_next_tick(CHECK_INTERVAL_SECONDS)
+        sleep_until_next_tick(CHECK_INTERVAL_S)
 
 
 if __name__ == "__main__":
     try:
-        main()
+        run()
     except KeyboardInterrupt:
-        print(f"\n\n  🛑  Looper stopped by user (Ctrl+C). Goodbye.\n")
+        print(f"\n\n  🛑  Looper stopped by user.  {now_str()}\n")

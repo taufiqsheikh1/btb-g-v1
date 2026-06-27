@@ -28,7 +28,11 @@ GEMINI_URL     = (
 )
 
 if not GEMINI_API_KEY:
-    raise ValueError("GEMINI_API_KEY is not set in config.py")
+    import warnings
+    warnings.warn(
+        "GEMINI_API_KEY is not set in config.py — Gemini features unavailable (not used in trading).",
+        stacklevel=2,
+    )
 
 
 # ── Internal POST ─────────────────────────────────────────────────────────────

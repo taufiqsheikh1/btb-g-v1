@@ -1,10 +1,10 @@
 """
-main.py — Dashboard
+main.py — Interactive CLI
 
 Options:
-  1. SGSO workflow (once, auto) — screen → Gemini → order
-  2. Start looper               — keeps running autonomously
-  3. View PnL history           — fetch and display closed PnL
+  1. Run pipeline once (auto)  — screener → selector → order
+  2. Start looper              — autonomous mode
+  3. View PnL history          — fetch and display closed trades
   4. Exit
 
 Run:
@@ -13,92 +13,89 @@ Run:
 
 import traceback
 from core import screener
-from flow import gemini_screen, order, pnl
+from flow import selector, order, pnl
 import looper
 
 
-def run_sgso_once():
-    """Run the full SGSO pipeline once in auto mode."""
-    print("\n  🚀  Running SGSO workflow …\n")
+def run_pipeline_once():
+    print("\n  🚀  Running pipeline (once) …\n")
 
-    print("[1/3] 🔍  Running screener …")
+    print("[1/3] 🔍  Screener …")
     try:
         result = screener.run()
         if not result:
-            print("  ⛔  Screener returned no candidates. Stopping.")
+            print("  ⛔  Screener returned no candidates.")
             return
-        print("  ✅  Screener done.")
+        print(f"  ✅  {len(result.get('coins', []))} candidate(s) found.")
     except Exception as e:
-        print(f"  ❌  Screener error: {e}")
+        print(f"  ❌  Screener failed: {e}")
         traceback.print_exc()
         return
 
-    print("\n[2/3] 🤖  Running Gemini screen …")
+    print("\n[2/3] 📐  Selector …")
     try:
-        decision = gemini_screen.run()
+        decision = selector.run()
         if not decision:
-            print("  ⛔  Gemini returned no decision. Stopping.")
+            print("  ⛔  No trade selected.")
             return
-        print(f"  ✅  Decision: {decision.get('symbol')} {decision.get('direction')} "
-              f"| Entry={decision.get('entry')} TP={decision.get('tp')} Lev={decision.get('leverage')}x")
+        print(f"  ✅  {decision['symbol']} {decision['direction']} "
+              f"RoM:{decision.get('rom_pct')}%  conf:{decision.get('confidence')}/100")
     except Exception as e:
-        print(f"  ❌  Gemini error: {e}")
+        print(f"  ❌  Selector failed: {e}")
         traceback.print_exc()
         return
 
-    print("\n[3/3] 📤  Placing order …")
+    print("\n[3/3] 📤  Order …")
     try:
-        res = order.run(auto=True)
-        if res:
-            print(f"  ✅  Order placed: {res.get('order_id')}")
+        result = order.run(auto=True)
+        if result:
+            print(f"  ✅  Order placed — ID: {result.get('order_id')}")
         else:
-            print("  ⚠️   Order returned no result (SKIP or error).")
+            print("  ⛔  Order not placed.")
     except Exception as e:
-        print(f"  ❌  Order error: {e}")
+        print(f"  ❌  Order failed: {e}")
         traceback.print_exc()
 
 
-def print_menu():
-    print("\n" + "═" * 44)
-    print("  📊  BTB-G DASHBOARD")
-    print("═" * 44)
-    print("  [1]  SGSO workflow — run once (auto)")
-    print("  [2]  Start looper — run continuously")
+def view_pnl():
+    print("\n  📈  Fetching PnL history …\n")
+    try:
+        pnl.run()
+    except Exception as e:
+        print(f"  ❌  PnL fetch failed: {e}")
+
+
+def show_menu():
+    print(f"\n{'═'*42}")
+    print(f"  🤖  BTB-G — Algo Scalping Bot")
+    print(f"{'═'*42}")
+    print("  [1]  Run pipeline once (auto)")
+    print("  [2]  Start looper (autonomous)")
     print("  [3]  View PnL history")
     print("  [4]  Exit")
-    print("═" * 44)
+    print(f"{'═'*42}")
 
 
 def main():
     while True:
-        print_menu()
-        choice = input("  Select: ").strip()
+        show_menu()
+        choice = input("  Choice: ").strip()
 
         if choice == "1":
-            run_sgso_once()
-            input("\n  Press Enter to return to menu …")
-
+            run_pipeline_once()
         elif choice == "2":
-            print("\n  🔄  Starting looper … (Ctrl+C to stop)\n")
+            print("\n  Starting looper — press Ctrl+C to stop.\n")
             try:
-                looper.main()
+                looper.run()
             except KeyboardInterrupt:
-                print("\n  🛑  Looper stopped. Returning to menu.\n")
-
+                print("\n  🛑  Looper stopped.")
         elif choice == "3":
-            try:
-                pnl.run()
-            except Exception as e:
-                print(f"  ❌  PnL error: {e}")
-                traceback.print_exc()
-            input("\n  Press Enter to return to menu …")
-
+            view_pnl()
         elif choice == "4":
-            print("\n  Bye!\n")
+            print("\n  Goodbye.\n")
             break
-
         else:
-            print("  Invalid option — enter 1, 2, 3, or 4.")
+            print("  Invalid choice.")
 
 
 if __name__ == "__main__":
