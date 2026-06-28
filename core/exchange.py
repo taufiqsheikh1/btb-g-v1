@@ -12,10 +12,12 @@ No other module imports pybit or creates sessions.
 """
 
 import math
+import random
 import time
 import requests
 from pybit.unified_trading import HTTP
 import config
+from core.throttle import acquire as _throttle_acquire
 
 # ── Session (created once at import time) ─────────────────────────────────────
 
@@ -39,102 +41,97 @@ if _raw_tp not in ("Limit", "Market"):
 # PUBLIC MARKET DATA  (unauthenticated, uses requests)
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def get_klines(symbol, interval, limit=50, retries=3):
+_RATE_LIMIT_RETRIES = 5
+_NORMAL_RETRIES = 3
+_BACKOFF_MAX = 30.0
+
+
+def _public_get(path, params, retries=None, label=""):
+    if retries is None:
+        retries = _NORMAL_RETRIES
     for attempt in range(retries):
         try:
-            r = requests.get(f"{BASE_URL}/v5/market/kline", params={
-                "category": "linear", "symbol": symbol,
-                "interval": interval, "limit": limit,
-            }, timeout=10)
+            _throttle_acquire(1)
+            r = requests.get(f"{BASE_URL}{path}", params=params, timeout=10)
             r.raise_for_status()
             data = r.json()
             if data.get("retCode", 0) != 0:
                 raise ValueError(f"Bybit error {data.get('retCode')}: {data.get('retMsg')}")
-            raw = data["result"]["list"]
-            candles = []
-            for row in reversed(raw):
-                candles.append({
-                    "time": int(row[0]), "open": float(row[1]),
-                    "high": float(row[2]), "low": float(row[3]),
-                    "close": float(row[4]), "volume": float(row[5]),
-                })
-            return candles
-        except Exception as e:
-            print(f"  ⚠️ get_klines attempt {attempt + 1} failed for {symbol}/{interval}: {e}")
+            return data
+        except ValueError as e:
+            err_str = str(e)
+            is_ratelimit = "10006" in err_str
+            if is_ratelimit:
+                reset_ts = r.headers.get("X-Bapi-Limit-Reset-Timestamp")
+                if reset_ts:
+                    reset_s = int(reset_ts) / 1000.0
+                    wait = max(0.1, reset_s - time.time() + 0.1)
+                    print(f"  ⚠️  Rate limited — waiting {wait:.1f}s (reset at {reset_ts})")
+                    time.sleep(wait)
+                else:
+                    backoff = min(2 ** attempt + random.uniform(0, 1), _BACKOFF_MAX)
+                    print(f"  ⚠️  Rate limited — backing off {backoff:.1f}s")
+                    time.sleep(backoff)
+                if attempt >= retries - 1:
+                    raise RuntimeError(f"Rate limited after {retries} attempts: {label} {e}")
+                continue
+            print(f"  ⚠️  {label} attempt {attempt + 1} failed: {e}")
             if attempt < retries - 1:
                 time.sleep(2 ** attempt)
-    raise RuntimeError(f"get_klines failed for {symbol}/{interval} after {retries} attempts.")
-
-
-def get_orderbook(symbol, limit=20, retries=3):
-    for attempt in range(retries):
-        try:
-            r = requests.get(f"{BASE_URL}/v5/market/orderbook", params={
-                "category": "linear", "symbol": symbol, "limit": limit,
-            }, timeout=10)
-            r.raise_for_status()
-            data = r.json()
-            if data.get("retCode", 0) != 0:
-                raise ValueError(f"Bybit error {data.get('retCode')}: {data.get('retMsg')}")
-            return data["result"]
         except Exception as e:
-            print(f"  ⚠️ get_orderbook attempt {attempt + 1} failed for {symbol}: {e}")
+            print(f"  ⚠️  {label} attempt {attempt + 1} failed: {e}")
             if attempt < retries - 1:
                 time.sleep(2 ** attempt)
-    raise RuntimeError(f"get_orderbook failed for {symbol} after {retries} attempts.")
+    raise RuntimeError(f"{label} failed after {retries} attempts.")
 
 
-def get_ticker(symbol, retries=3):
-    for attempt in range(retries):
-        try:
-            r = requests.get(f"{BASE_URL}/v5/market/tickers", params={
-                "category": "linear", "symbol": symbol,
-            }, timeout=10)
-            r.raise_for_status()
-            data = r.json()
-            if data.get("retCode", 0) != 0:
-                raise ValueError(f"Bybit error {data.get('retCode')}: {data.get('retMsg')}")
-            return data["result"]["list"][0]
-        except Exception as e:
-            print(f"  ⚠️ get_ticker attempt {attempt + 1} failed for {symbol}: {e}")
-            if attempt < retries - 1:
-                time.sleep(2 ** attempt)
-    raise RuntimeError(f"get_ticker failed for {symbol} after {retries} attempts.")
+def get_klines(symbol, interval, limit=50, retries=None):
+    label = f"get_klines {symbol}/{interval}"
+    data = _public_get("/v5/market/kline", {
+        "category": "linear", "symbol": symbol,
+        "interval": interval, "limit": limit,
+    }, retries=retries, label=label)
+    raw = data["result"]["list"]
+    candles = []
+    for row in reversed(raw):
+        candles.append({
+            "time": int(row[0]), "open": float(row[1]),
+            "high": float(row[2]), "low": float(row[3]),
+            "close": float(row[4]), "volume": float(row[5]),
+        })
+    return candles
 
 
-def get_recent_trades(symbol, limit=30, retries=3):
-    for attempt in range(retries):
-        try:
-            r = requests.get(f"{BASE_URL}/v5/market/recent-trade", params={
-                "category": "linear", "symbol": symbol, "limit": limit,
-            }, timeout=10)
-            r.raise_for_status()
-            data = r.json()
-            if data.get("retCode", 0) != 0:
-                raise ValueError(f"Bybit error {data.get('retCode')}: {data.get('retMsg')}")
-            return data["result"]["list"]
-        except Exception as e:
-            print(f"  ⚠️ get_recent_trades attempt {attempt + 1} failed for {symbol}: {e}")
-            if attempt < retries - 1:
-                time.sleep(2 ** attempt)
-    raise RuntimeError(f"get_recent_trades failed for {symbol} after {retries} attempts.")
+def get_orderbook(symbol, limit=20, retries=None):
+    label = f"get_orderbook {symbol}"
+    data = _public_get("/v5/market/orderbook", {
+        "category": "linear", "symbol": symbol, "limit": limit,
+    }, retries=retries, label=label)
+    return data["result"]
 
 
-def get_all_tickers(retries=3):
-    for attempt in range(retries):
-        try:
-            r = requests.get(f"{BASE_URL}/v5/market/tickers",
-                             params={"category": "linear"}, timeout=10)
-            r.raise_for_status()
-            data = r.json()
-            if data.get("retCode", 0) != 0:
-                raise ValueError(f"Bybit error {data.get('retCode')}: {data.get('retMsg')}")
-            return data["result"]["list"]
-        except Exception as e:
-            print(f"  ⚠️ get_all_tickers attempt {attempt + 1} failed: {e}")
-            if attempt < retries - 1:
-                time.sleep(2 ** attempt)
-    raise RuntimeError(f"get_all_tickers failed after {retries} attempts.")
+def get_ticker(symbol, retries=None):
+    label = f"get_ticker {symbol}"
+    data = _public_get("/v5/market/tickers", {
+        "category": "linear", "symbol": symbol,
+    }, retries=retries, label=label)
+    return data["result"]["list"][0]
+
+
+def get_recent_trades(symbol, limit=30, retries=None):
+    label = f"get_recent_trades {symbol}"
+    data = _public_get("/v5/market/recent-trade", {
+        "category": "linear", "symbol": symbol, "limit": limit,
+    }, retries=retries, label=label)
+    return data["result"]["list"]
+
+
+def get_all_tickers(retries=None):
+    label = "get_all_tickers"
+    data = _public_get("/v5/market/tickers",
+                        {"category": "linear"},
+                        retries=retries, label=label)
+    return data["result"]["list"]
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -143,6 +140,7 @@ def get_all_tickers(retries=3):
 
 def get_instrument_info(symbol):
     """Returns min_qty, qty_step, tick_size, and max_leverage for a linear symbol."""
+    _throttle_acquire(1)
     r = _session.get_instruments_info(category="linear", symbol=symbol)
     info = r["result"]["list"][0]
     lot = info["lotSizeFilter"]
@@ -170,6 +168,7 @@ def get_wallet_balance_usdt():
             return default
 
     try:
+        _throttle_acquire(1)
         r = _session.get_wallet_balance(accountType="UNIFIED", coin="USDT")
         result_list = r.get("result", {}).get("list", [])
         if not result_list:
@@ -201,6 +200,7 @@ def get_wallet_balance_usdt():
 
 def get_positions():
     """Returns all open linear positions with a non-zero size."""
+    _throttle_acquire(1)
     r = _session.get_positions(category="linear", settleCoin="USDT")
     if r.get("retCode", 0) != 0:
         raise ValueError(f"Bybit error {r.get('retCode')}: {r.get('retMsg')}")
@@ -220,6 +220,7 @@ def has_active_position():
 
 def get_closed_pnl(limit=50):
     """Returns closed PnL records for linear contracts."""
+    _throttle_acquire(1)
     r = _session.get_closed_pnl(category="linear", limit=limit)
     if r.get("retCode") != 0:
         raise ValueError(f"Bybit error {r.get('retCode')}: {r.get('retMsg')}")
@@ -228,6 +229,7 @@ def get_closed_pnl(limit=50):
 
 def get_open_orders(symbol):
     """Returns (dca_orders, tp_orders) for the given symbol."""
+    _throttle_acquire(1)
     r = _session.get_open_orders(category="linear", symbol=symbol, limit=50)
     if r.get("retCode", 0) != 0:
         raise ValueError(f"Bybit error {r.get('retCode')}: {r.get('retMsg')}")
@@ -250,6 +252,7 @@ def detect_position_mode(symbol, direction):
     One-Way → 0. Hedge → 1 for LONG, 2 for SHORT.
     """
     try:
+        _throttle_acquire(1)
         r = _session.get_positions(category="linear", symbol=symbol)
         pos_list = r.get("result", {}).get("list", [])
         if len(pos_list) > 1:
@@ -273,6 +276,7 @@ def set_leverage(symbol, leverage):
     """Syncs leverage on Bybit for a symbol. Handles 'already set' gracefully."""
     print(f"⚙️   Syncing exchange leverage to {leverage}x for {symbol} ...")
     try:
+        _throttle_acquire(1)
         _session.set_leverage(
             category="linear",
             symbol=symbol,
@@ -289,11 +293,13 @@ def set_leverage(symbol, leverage):
 
 def cancel_order(symbol, order_id):
     """Cancels a single order by ID."""
+    _throttle_acquire(1)
     _session.cancel_order(category="linear", symbol=symbol, orderId=order_id)
 
 
 def cancel_all_orders(symbol):
     """Cancels all open orders for a symbol."""
+    _throttle_acquire(1)
     _session.cancel_all_orders(category="linear", symbol=symbol)
 
 
@@ -304,6 +310,7 @@ def cancel_other_coin_orders(symbol):
     """
     print(f"\n🔍  Checking for open orders on other coins …")
     try:
+        _throttle_acquire(1)
         response  = _session.get_open_orders(category="linear", settleCoin="USDT")
         all_orders = response.get("result", {}).get("list", [])
     except Exception as e:
@@ -326,6 +333,7 @@ def cancel_other_coin_orders(symbol):
     cancelled, failed = 0, 0
     for order in other_orders:
         try:
+            _throttle_acquire(1)
             _session.cancel_order(category="linear", symbol=order["symbol"], orderId=order["orderId"])
             print(f"       ✅  Cancelled order {order['orderId']} on {order['symbol']}")
             cancelled += 1
@@ -408,6 +416,7 @@ def place_entry_order(symbol, direction, entry, tp, qty, qty_step, position_idx)
                 "tpLimitPrice": str(tp),
             }
 
+    _throttle_acquire(1)
     return _session.place_order(
         category="linear",
         symbol=symbol,
@@ -445,6 +454,7 @@ def place_dca_order(symbol, side, position_idx, dca_price, tp_price, dca_qty, qt
             "tpLimitPrice": str(tp_price),
         }
 
+    _throttle_acquire(1)
     return _session.place_order(
         category="linear",
         symbol=symbol,
@@ -466,6 +476,7 @@ def place_tp_order(symbol, tp_close_side, position_idx, p_price, p_qty, qty_step
     """
     qty_str = _format_qty(p_qty, qty_step)
 
+    _throttle_acquire(1)
     return _session.place_order(
         category="linear",
         symbol=symbol,
@@ -485,6 +496,7 @@ def place_market_close(symbol, close_side, position_idx, size):
     Always market — this is never toggled.
     Returns the raw Bybit API result dict.
     """
+    _throttle_acquire(1)
     return _session.place_order(
         category="linear",
         symbol=symbol,

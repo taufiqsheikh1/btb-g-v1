@@ -61,7 +61,7 @@ def run_pipeline():
         if not result:
             print("  ⛔  Screener: no candidates. Skipping cycle.")
             return False
-        coins = result.get("coins", [])
+        coins = result
         print(f"  ✅  Screener done — {len(coins)} candidate(s).")
     except Exception as e:
         print(f"  ❌  Screener error: {e}")
@@ -111,6 +111,11 @@ def run():
 
     last_pm_run = 0.0
     last_reversal_risk = 0.0
+
+    _start_delta = CHECK_INTERVAL_S - (time.time() % CHECK_INTERVAL_S)
+    if _start_delta >= 5:
+        print(f"  ⏳  Waiting {int(_start_delta)}s for next wall-clock tick …")
+        time.sleep(_start_delta)
 
     while True:
         tick_start = time.time()

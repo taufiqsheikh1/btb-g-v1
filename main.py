@@ -26,7 +26,7 @@ def run_pipeline_once():
         if not result:
             print("  ⛔  Screener returned no candidates.")
             return
-        print(f"  ✅  {len(result.get('coins', []))} candidate(s) found.")
+        print(f"  ✅  {len(result)} candidate(s) found.")
     except Exception as e:
         print(f"  ❌  Screener failed: {e}")
         traceback.print_exc()

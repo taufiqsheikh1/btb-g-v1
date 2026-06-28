@@ -187,7 +187,8 @@ How to measure this: track `cycle_log.csv`. If the majority of outcomes are `TP_
 btb-g-v2/
 │
 ├── core/
-│   ├── exchange.py       ← All Bybit interaction: session, data, order placement
+│   ├── throttle.py       ← Token-bucket rate limiter (8 req/s default)
+│   ├── exchange.py       ← All Bybit interaction: session, data, order, throttled
 │   ├── indicators.py     ← Pure TA math: ATR, RSI, ADX, EMA, BB, VWAP, swing levels
 │   ├── analysis.py       ← Builds multi-timeframe indicator snapshot for one symbol
 │   ├── screener.py       ← Ticker pre-filter + 3-gate scoring pipeline
@@ -513,6 +514,33 @@ Fires when ≥ 60 minutes since last run AND position notional ≥ 2 units. Repl
 | `cycle_log.csv` | pm | dashboard | Per-cycle: start balance, end balance, PnL USD, PnL %, outcome, reversal_risk, risk_adjusted |
 
 **Key metric to watch:** In `cycle_log.csv`, the ratio of `TP_HIT` to `CYCLE_STOP` outcomes is your primary signal of entry quality. A healthy bot sees `CYCLE_STOP` rarely.
+
+---
+
+## Rate limiting
+
+Bybit enforces two rate limits:
+- **UID-level** — 10 req/s per API key for futures (default accounts)
+- **IP-level** — 600 requests per 5-second window per IP
+
+The bot uses a token-bucket rate limiter (`core/throttle.py`) that all API calls pass through, capped at **8 req/s** — safely under both limits.
+
+### What happens on rate-limit errors
+
+When a call returns `retCode: 10006` ("Too many visits"):
+1. The response `X-Bapi-Limit-Reset-Timestamp` header is checked — if present, sleeps exactly until the reset time with a 100ms buffer
+2. If the header is absent (common on public endpoints), exponential backoff with jitter is used (`2^attempt + random 0–1s`, capped at 30s)
+3. Up to 5 retries for rate-limited calls
+
+### Token-bucket throttle
+
+The throttle (`core/throttle.py`) enforces a steady 8 req/s average with burst capacity equal to the rate. Every `exchange.py` function (both public `requests.get` and authenticated `_session.*` calls) acquires a token before sending. If tokens are exhausted, the call blocks (sleeps) rather than firing and hitting the limit.
+
+### Reducing call volume
+
+- **BTC regime caching** — `screener.py` caches BTC klines for 5 minutes, saving 2 calls per pipeline run
+- **First-tick alignment** — `looper.py` now sleeps to the next 5-minute wall-clock boundary on startup instead of running immediately, preventing back-to-back pipeline runs
+- **Intra-run pacing** — 0.4s gap between coin iterations in the screener spreads ~60 calls over ~24s instead of a rapid burst
 
 ---
 

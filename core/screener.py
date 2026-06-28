@@ -70,8 +70,16 @@ def log_skip(symbol, gate, reason):
 
 # ── BTC REGIME ────────────────────────────────────────────────────────────────
 
+_BTC_CACHE_TTL = 300  # 5 minutes
+_btc_cache = {"ts": 0.0, "data": None}
+
 def get_btc_regime():
-    print("📡  Checking BTC market regime …")
+    now = time.time()
+    if now - _btc_cache["ts"] < _BTC_CACHE_TTL and _btc_cache["data"] is not None:
+        print("📡  BTC regime (cached)")
+        return _btc_cache["data"]
+
+    print("📡  Checking BTC market regime (fresh) …")
     c1h = exchange.get_klines("BTCUSDT", "60",  limit=100)
     c4h = exchange.get_klines("BTCUSDT", "240", limit=60)
 
@@ -120,7 +128,7 @@ def get_btc_regime():
     print(f"    Bull: {bull}/4 | Bear: {bear}/4 | Trending: {trending}")
     print(f"    ➜  Regime: {regime}")
 
-    return {
+    result = {
         "regime":     regime,
         "btc_price":  price,
         "rsi_1h":     rsi_1h,
@@ -131,6 +139,9 @@ def get_btc_regime():
         "ema50_4h":   fmt(ema50_4h),
         "trending":   trending,
     }
+    _btc_cache["ts"] = now
+    _btc_cache["data"] = result
+    return result
 
 
 # ── PRE-FILTER: TICKER SCORING ────────────────────────────────────────────────
@@ -463,7 +474,7 @@ def run():
             if not ok:
                 gate1_fail += 1
                 log_skip(symbol, "gate1", reason)
-                time.sleep(0.15)
+                time.sleep(0.4)
                 continue
 
             passed_gate1 += 1
@@ -476,11 +487,11 @@ def run():
                 else:
                     gate_data_fail += 1
                     log_skip(symbol, "data", fail_reason)
-                time.sleep(0.15)
+                time.sleep(0.4)
                 continue
 
             results.append(coin)
-            time.sleep(0.15)
+            time.sleep(0.4)
         except Exception as e:
             print(f"    ❌  {symbol} unexpected error: {e}")
             continue
