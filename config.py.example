@@ -57,6 +57,12 @@ MAX_DCA_BUDGET_PCT = 15.0   # Hard cap on total margin deployed to DCA tiers as 
                              # ORDER_SIZE_PCT.  Recomputed fresh each PM cycle from
                              # current equity so it scales with account growth/drawdown.
 
+# ── Gridient geometric spacing ─────────────────────────────────────────────────
+GEO_RATIO       = 1.5    # Geometric progression ratio for DCA/TP tier spacing.
+                          # Each tier is GEO_RATIO × further from the previous,
+                          # creating a fade-out effect.  At 1.5, gap grows 50%
+                          # per tier.  At 2.0, gap doubles each tier.
+
 # ── Duration tier upgrade threshold ───────────────────────────────────────────
 TIER_UPGRADE_THRESHOLD = 1.5  # A longer-duration tier must offer this multiple of
                                # ROM-per-minute vs the shorter one to be chosen.

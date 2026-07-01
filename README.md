@@ -96,7 +96,7 @@ The most important risk control is **not entering bad trades in the first place*
   3. **RSI extreme** — rejects LONG above RSI 72 or SHORT below RSI 28. Entries at RSI extremes are statistically likely to pause or reverse before reaching TP.
   4. **Required volume spike** — rejects if volume spike is below 1.3×, regardless of how well the trade scores elsewhere. A move without participation lacks conviction.
   5. **Structural proximity** — rejects if entry is more than 0.4× ATR from the nearest swing level. An entry with no nearby support/resistance is "in open air" with no structural reason to hold or continue.
-- The selector then applies a profitability gate: if the safe TP (after a 15% pullback from the structural level) cannot return at least `MIN_ROM_PCT` on margin even at the symbol's max leverage, the trade is skipped entirely.
+- The selector then applies a profitability gate: if the safe TP (after a 15% pullback from the structural level) cannot return at least `MIN_ROM_PCT` on margin even at the symbol's max leverage, the trade is skipped entirely. **Note on fees:** Bybit's maximum taker fee at 100× leverage is approximately 15% of margin. The bot's ROM targets (20–35+%) are set well above this threshold, so fees do not threaten per-cycle profitability. Maker exits (Limit TP type) reduce this further.
 - A 7-factor confidence score (ADX, RSI, EMA stack, VWAP, volume spike, BB squeeze, 1h EMA) must clear a threshold before any order is placed.
 - Counter-regime trades (e.g. LONG when BTC is BEARISH) require a higher confidence score (70 vs 55).
 - BTC regime CHOPPY can optionally be skipped entirely (`SKIP_CHOPPY_REGIME = True`) instead of falling back to the orderbook-imbalance tiebreak — CHOPPY entries tend to be the lowest quality since there's no clear macro direction to lean on.
@@ -105,19 +105,19 @@ The most important risk control is **not entering bad trades in the first place*
 
 ### Layer 2 — DCA rescue grid (secondary defence)
 
-When a trade goes against the entry, the Position Manager (running every 15 minutes) deploys a rescue grid of limit buy orders at structural support levels below the mark price (for longs) or structural resistance above (for shorts). Each DCA tier has its own take-profit order.
+When a trade goes against the entry, the Position Manager (running every 15 minutes) deploys a rescue grid of limit buy orders at geometric ATR distances below the mark price (for longs) or above (for shorts). Each DCA tier has its own embedded take-profit order.
 
 The rescue grid averages down the cost basis so that when price recovers even partially, all layers can exit profitably.
 
 Key parameters:
 - `MAX_DCA_TIERS = 3` — maximum rescue tiers
 - `MAX_DCA_BUDGET_PCT = 15` — hard cap as % of current wallet balance (recomputed each PM cycle, measured in margin value without leverage)
-- Tiers are anchored to swing levels; ATR multiples used as fallback
-- Minimum 0.5× ATR spacing from mark; minimum 0.4× ATR between tiers
+- Tiers are placed at geometric ATR distances from the current mark price (see Gridient below for the spacing formula)
+- `GEO_RATIO = 1.5` — each successive tier is 1.5× further than the previous (configurable)
 
 **The rescue grid is designed to be used rarely. When it fires frequently, it means entry quality has degraded — the screener thresholds or confidence floor should be reviewed.**
 
-### Layer 2.5 — Reversal risk scaling (continuous adaptation)
+### Layer 2.5 — Gridient: geometric reversal risk scaling (continuous adaptation)
 
 Every 5 minutes while a position is open, `core/risk_score.py` computes a **reversal risk score** (0.0–1.0) from four signals:
 
@@ -128,16 +128,36 @@ Every 5 minutes while a position is open, `core/risk_score.py` computes a **reve
 | Momentum alignment | 0.20 | RSI confirms the adverse direction (no divergence) |
 | Regime flip | 0.15 | BTC regime flipped against the trade direction since entry |
 
-This score feeds into `pm.py` to dynamically scale two things:
+This score feeds into `pm.py` to dynamically scale the rescue grid — this is the **Gridient** (Grid + Gradient):
 
-- **DCA tier spacing** — contracts from normal toward a `0.15×` minimum as risk rises. At high risk, tiers are placed closer to the mark price and closer together, giving the adverse move less room.
-- **TP pullback** — DCA take-profits are pulled back from their structural level toward the DCA entry price (up to 40% of the distance). At high risk, TPs fill on smaller bounces, exiting faster.
+| Risk level | DCA spacing (grid) | TP placement |
+|---|---|---|
+| **Low** | Compressed — tight tiers, close to mark | Expanded — full ATR distance TP, max profit |
+| **High** | Expanded — wide tiers, far from mark | Compressed — pulled back toward entry, fast exit |
+
+**Geometric progression:** DCA and TP tiers follow a geometric spacing formula. Each successive tier is `GEO_RATIO` × further from the previous one, creating a fade-out effect — tight near the current price, spreading out with distance. `GEO_RATIO` is configurable in `config.py` (default 1.5). At ratio 1.0, spacing is linear (equal gaps). At 1.5+ the first tier is closest, subsequent tiers fan out like a gradient.
+
+The logic:
+
+- **DCA tier spacing** — base distance scales with reversal risk (`spacing_multiplier = 1.0 + reversal_risk`). Each tier is placed at a geometric ATR distance from the current mark price:
+  ```
+  tier_0_gap  = ATR × 0.5 × spacing_multiplier × GEO_RATIO⁰
+  tier_1_gap  = ATR × 0.5 × spacing_multiplier × GEO_RATIO¹
+  tier_2_gap  = ATR × 0.5 × spacing_multiplier × GEO_RATIO²
+  cumulative  = tier_0 + tier_1 + tier_2
+  ```
+  At high risk, every gap is wider (scaled by `spacing_multiplier`) and the geometric ratio pushes deeper tiers proportionally further out.
+- **TP pullback** — DCA take-profits are pulled back from their geometric ATR distance toward the DCA entry price (up to 40% of the distance). `tp_pullback_ratio = reversal_risk × 0.40`. At high risk, TPs fill on smaller bounces, exiting faster.
+
+**Embedded TP per DCA tier:** Every DCA limit order carries its own take-profit, placed at a geometric ATR distance above/below that DCA tier's own entry price (not the initial entry). This creates a staggered ladder: the nearest DCA tier's TP is closest to the mark (smallest bounce needed to exit), and each deeper tier's TP is progressively higher (needs a larger recovery).
+
+**Hourly TP recalibration from average entry:** Once per hour, all standalone (reduceOnly) TP orders are replaced with fresh ones. These are placed at geometric ATR distances from the **average entry price** of the whole position, one TP per filled unit, sized by the unit's margin at the target price. This ensures that after multiple DCA tiers have filled, all units have exit targets that reflect the current Gridient conditions, regardless of which DCA price each unit entered at.
 
 If the reversal risk **jumps by ≥0.30** between consecutive 5-minute ticks, the PM runs immediately (out of cycle) rather than waiting for its normal 15-minute cadence. This catches sharp reversals before the next scheduled PM run.
 
 The risk score is computed from data the bot already fetches (candles, indicators, BTC regime) — no additional API calls beyond a lightweight single-timeframe BTC regime check. The score and its sub-signals are logged to `pm_history.csv` on every PM action and to `cycle_log.csv` on every cycle end.
 
-**This is not a separate exit mechanism — it reuses the existing grid machinery with dynamic geometry.** At maximum risk, the grid compresses tightly enough that the position is effectively walked to the door by the same DCA/TP code, rather than needing a separate hard-exit path.
+**This is not a separate exit mechanism — it reuses the existing grid machinery with dynamic geometry.** At maximum risk, DCA spacing is at its widest (avoid overcommitting) and TPs are at their tightest (fast exits), walking the position to the door through the same DCA/TP code rather than needing a separate hard-exit path.
 
 ### Layer 3 — Cycle stop guard (last resort)
 
@@ -175,7 +195,7 @@ How to measure this: track `cycle_log.csv`. If the majority of outcomes are `TP_
 
 **When the trade goes right:** Price reaches the safe TP. The order fills automatically. Cycle ends cleanly. The bot waits for the next screener cycle.
 
-**When the trade goes wrong:** Price moves against the entry. No stop-loss fires on the individual position. Instead, the Position Manager deploys the DCA rescue grid — limit orders at lower structural support levels, each with its own TP. When price recovers, all layers exit profitably even if the initial entry was underwater.
+**When the trade goes wrong:** Price moves against the entry. No stop-loss fires on the individual position. Instead, the Position Manager deploys the DCA rescue grid — limit orders at geometric ATR distances below (or above for shorts) the current market price, each with its own embedded TP. The rescue grid averages down the cost basis so that when price recovers even partially, the staggered TP ladder exits profitably layer by layer.
 
 **Emergency exit:** At the start of every PM cycle, if wallet equity has dropped more than `CYCLE_STOP_PCT` (10%) below `cycle_start_balance`, the bot cancels all orders and closes at market price immediately.
 
@@ -232,7 +252,7 @@ btb-g-v2/
 | `core/risk_score.py` | Computes reversal risk (structure break, volume, momentum, regime) for open positions | Trading decisions or order placement |
 | `flow/selector.py` | Picks coin, direction, entry, safe TP, leverage; calls exchange only for wallet balance, instrument info, and (CHOPPY-only) orderbook — never re-fetches candles already computed by the screener | Re-fetching data the screener already has |
 | `flow/order.py` | Places the entry order, reuses instrument info from `decision.json` when available | Screening or selection |
-| `flow/pm.py` | Manages open position; uses reversal risk to dynamically scale grid spacing and TP pullback | Entry decisions |
+| `flow/pm.py` | Manages open position; deploys geometric Gridient DCA grid every 15 min, recalibrates TPs hourly from average entry, handles cycle stop | Entry decisions |
 
 ---
 
@@ -287,6 +307,11 @@ CYCLE_STOP_PCT   = 10.0    # Exit everything if equity drops this % from cycle s
 # DCA rescue grid
 MAX_DCA_TIERS      = 3     # Max rescue tiers
 MAX_DCA_BUDGET_PCT = 15.0  # Max total margin deployed to DCA tiers as % of wallet balance
+
+# Gridient geometric spacing
+GEO_RATIO          = 1.5   # Geometric progression ratio for DCA/TP tier spacing.
+                           # Each tier is GEO_RATIO × further than the previous.
+                           # 1.5 = 50% wider per tier (fade-out). 2.0 = double per tier.
 
 # Order settings
 TP_ORDER_TYPE    = "Limit" # "Limit" or "Market"
@@ -457,16 +482,16 @@ Counter-regime trades require confidence ≥ 70 instead of 55.
 
 Runs up to every 15 minutes while a position is open (can be triggered early by a reversal risk jump).
 
-### Dynamic risk scaling (applied every PM cycle)
+### Gridient: dynamic risk scaling (applied every PM cycle)
 
 If `reversal_risk > 0` was computed by the looper, `pm.py` applies:
 
 ```
-spacing_multiplier = max(1.0 - reversal_risk, 0.15)
-tp_pullback_ratio  = reversal_risk × 0.40
+spacing_multiplier = 1.0 + reversal_risk    # Gridient: DCA expands at high risk
+tp_pullback_ratio  = reversal_risk × 0.40   # Gridient: TP compresses at high risk
 ```
 
-These scale all DCA and TP geometry — higher risk means tighter spacing and sooner exits.
+These scale all DCA and TP geometry — higher risk means wider DCA spacing (avoid piling in) and sooner exits (pulled-back TPs).
 
 ### Cycle stop guard (runs first, every PM cycle)
 
@@ -478,26 +503,25 @@ if drop_pct >= CYCLE_STOP_PCT:
 
 `current_equity` is `total_wallet_balance` from Bybit — includes unrealised PnL in real time.
 
-### DCA grid (every PM cycle after stop check)
+### DCA grid (every PM cycle — always replaced)
 
-**HOLD vs REPLACE decision:**
-- REPLACE if mark price has moved ≥ `1.0× ATR` from where tiers were last placed
-- REPLACE if grid is older than 4 hours
-- REPLACE if no DCA orders are open
-- HOLD otherwise
+The PM **always** cancels existing open DCA limit orders and deploys fresh ones every cycle. No HOLD vs REPLACE decision: Gridient parameters change every 15 minutes, so the grid is always re-computed with the latest reversal risk.
 
-**When replacing (all spacing scaled by `spacing_multiplier`):**
+**Geometric Gridient placement (all spacing scaled by `spacing_multiplier`):**
 1. Compute DCA budget: `current_equity × MAX_DCA_BUDGET_PCT / 100` (recomputed fresh each cycle)
 2. Cancel all existing DCA orders
-3. Find zone anchors from `swing_levels()` — lows below mark for LONG, highs above for SHORT
-4. Fill remaining tiers with ATR multiples if fewer swing levels than `MAX_DCA_TIERS`
-5. Enforce minimum spacing (multiplied by `spacing_multiplier`) between tiers and from mark
-6. For each DCA price, find nearest structural exit (pulled back by `tp_pullback_ratio`)
-7. Place each tier with its paired TP, stopping when the next tier would exceed the computed budget
+3. Compute 3 DCA prices at geometric ATR distances from the current mark price:
+   ```
+   tier_0_distance = ATR × 0.5 × spacing_multiplier × GEO_RATIO⁰
+   tier_1_distance = ATR × 0.5 × spacing_multiplier × GEO_RATIO¹  (added cumulatively)
+   tier_2_distance = ATR × 0.5 × spacing_multiplier × GEO_RATIO²  (added cumulatively)
+   ```
+4. For each DCA price, compute the embedded TP at the same geometric ATR distance above/below the DCA price, pulled back by `tp_pullback_ratio`
+5. Place each tier with its paired embedded TP, stopping when the next tier would exceed the computed budget
 
 ### Hourly TP recalibration
 
-Fires when ≥ 60 minutes since last run AND position notional ≥ 2 units. Replaces standalone reduce-only TP orders with fresh structural levels, with spacing and pullback scaled by the current reversal risk.
+Fires when ≥ 60 minutes since last run AND position notional ≥ 2 units. Cancels all existing standalone reduce-only TP orders and places new ones at geometric ATR distances from the **average entry price**, one TP per filled unit. Each TP is sized by the unit's margin at the target price, and pulled back by the current Gridient pullback ratio.
 
 ---
 
@@ -510,7 +534,7 @@ Fires when ≥ 60 minutes since last run AND position notional ≥ 2 units. Repl
 | `last_order.json` | order | pm | Order receipt + `cycle_start_balance` |
 | `gate_skip_log.csv` | screener | — | Every coin rejected at each gate |
 | `pm_history.csv` | pm | — | Every PM action: DCA placements, TP recals, exits + reversal_risk, risk_signals |
-| `pm_state.json` | pm | pm | Persisted state: last grid price, grid age, last TP run |
+| `pm_state.json` | pm | pm | Persisted state: last TP run timestamp |
 | `cycle_log.csv` | pm | dashboard | Per-cycle: start balance, end balance, PnL USD, PnL %, outcome, reversal_risk, risk_adjusted |
 
 **Key metric to watch:** In `cycle_log.csv`, the ratio of `TP_HIT` to `CYCLE_STOP` outcomes is your primary signal of entry quality. A healthy bot sees `CYCLE_STOP` rarely.

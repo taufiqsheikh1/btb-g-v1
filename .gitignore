@@ -12,3 +12,4 @@ gate_skip_log.csv
 __pycache__/
 **/__init__.py
 logs/
+.todo

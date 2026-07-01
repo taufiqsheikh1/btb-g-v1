@@ -3,7 +3,7 @@ risk_score.py — Reversal risk score for open positions.
 
 Computes a 0.0–1.0 score indicating how likely the current position
 is about to reverse.  Used by pm.py to dynamically adjust grid spacing
-and TP placement: higher risk → tighter spacing, sooner exits.
+and TP placement: higher risk → wider DCA spacing (Gridient), sooner exits.
 
 Two entry points:
   - calculate_reversal_risk(candles, position_state, indicators_data)
