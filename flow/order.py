@@ -102,7 +102,7 @@ def run(auto=False):
     print(f"  Leverage  : {leverage}×")
     print(f"  Qty       : {qty}  (~${round(qty * entry, 2)} notional)")
     print(f"  TP type   : {exchange.TP_ORDER_TYPE}")
-    print(f"  Stop loss : NONE (DCA rescue grid via pm.py)")
+    print(f"  Stop loss : NONE (Gridient via pm.py)")
     print(f"{'─'*46}")
 
     if not auto:

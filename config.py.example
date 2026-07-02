@@ -11,7 +11,7 @@ GEMINI_MODEL   = "gemini-2.0-flash-lite"
 
 # ── Position sizing ───────────────────────────────────────────────────────────
 ORDER_SIZE_PCT  = 0.25   # Margin per trade as % of wallet balance (0.25 = 0.25%)
-                         # Keep this low — free margin is needed for DCA rescue tiers.
+                          # Keep this low — free margin is needed for Gridient rescue tiers.
 
 # ── Profitability gate ────────────────────────────────────────────────────────
 MIN_ROM_PCT     = 20.0   # Minimum return-on-margin % (after TP safety pullback) to enter.
@@ -49,7 +49,7 @@ CYCLE_STOP_PCT  = 5.0    # Exit the entire position via market order if wallet e
                          # drops this % below the balance recorded at cycle start.
                          # Measured on total account size, not position size.
 
-# ── DCA rescue grid ───────────────────────────────────────────────────────────
+# ── Gridient grid ─────────────────────────────────────────────────────────────
 MAX_DCA_TIERS      = 3      # Maximum rescue DCA tiers to deploy below/above entry.
 MAX_DCA_BUDGET_PCT = 15.0   # Hard cap on total margin deployed to DCA tiers as % of
                              # wallet balance.  e.g. 15.0 = up to 15% of your account.
@@ -72,6 +72,38 @@ TIER_UPGRADE_THRESHOLD = 1.5  # A longer-duration tier must offer this multiple 
 
 # ── Order settings ────────────────────────────────────────────────────────────
 TP_ORDER_TYPE   = "Limit"   # "Limit" (passive, no slippage) or "Market" (immediate fill)
+
+# ── Screener quality ──────────────────────────────────────────────────────────
+MIN_SCREENER_SCORE = 0.30  # Minimum composite score for a coin to be tradeable.
+                           # If the top-ranked coin scores below this, the entire
+                           # cycle is skipped — no trade placed.  0.25–0.35 is a
+                           # good band.  Lower = more trades, more risk.
+REGIME_BONUS_ENABLED = True   # Boost screener scores for coins trending in the
+                               # same direction as BTC.  BULLISH regime → coins
+                               # with EMA9 > EMA21 + price > VWAP get a bonus.
+
+# ── BTC regime quality filter ──────────────────────────────────────────────────
+MIN_BTC_ADX     = 18     # If BTC's 1h ADX is below this, the screener skips the
+                         # cycle entirely — no trend in BTC means altcoin direction
+                         # is unreliable.  Set to 0 to disable.
+
+# ── Pullback entry ─────────────────────────────────────────────────────────────
+PULLBACK_ENTRY_ENABLED = True   # Instead of entering at the current close, place
+                                 # limit orders below (LONG) / above (SHORT) the
+                                 # current price at the VWAP–EMA21 midpoint.  Buys
+                                 # dips in uptrends, sells rips in downtrends.
+
+# ── Directional confidence ─────────────────────────────────────────────────────
+ADX_DIRECTIONAL_CONFIDENCE = True  # When enabled, ADX in the confidence score
+                                    # only gives full points if the coin's own
+                                    # EMA9/21 stack aligns with the trade direction.
+                                    # Strong ADX against the trade = much less
+                                    # confidence.  Disable to restore pre-v3 behaviour.
+
+# ── Post-cycle-stop cooldown ───────────────────────────────────────────────────
+COOLDOWN_CYCLES = 2      # Skip this many 5-minute cycles after a CYCLE_STOP
+                         # emergency exit before the bot can enter another trade.
+                         # Prevents re-entering a hostile market immediately.
 
 # ── Testnet ───────────────────────────────────────────────────────────────────
 TESTNET         = True   # True = paper trading on Bybit Testnet. False = live.

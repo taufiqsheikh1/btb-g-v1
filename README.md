@@ -1,6 +1,8 @@
-# BTB-G v2 — Autonomous Algo Scalping Bot
+# BTB-G v3 — Autonomous Algo Scalping Bot
 
-BTB-G v2 is a fully autonomous cryptocurrency scalping bot for Bybit Linear Perpetual markets. All trading decisions — coin selection, direction, entry, take-profit, Gridient rescue grid management, and emergency exit — are made by deterministic Python logic with zero AI calls during trading.
+BTB-G v3 is a fully autonomous cryptocurrency scalping bot for Bybit Linear Perpetual markets. All trading decisions — coin selection, direction, entry, take-profit, Gridient management, and emergency exit — are made by deterministic Python logic with zero AI calls during trading.
+
+(v3 improves entry quality with regime-directional screening, pullback limit entries, TP level recency filtering, directional confidence scoring, and post-cycle-stop cooldowns — all designed to push the bot toward the ideal of "TP fills cleanly, Gridient rarely fires.")
 
 ---
 
@@ -8,7 +10,7 @@ BTB-G v2 is a fully autonomous cryptocurrency scalping bot for Bybit Linear Perp
 
 ### The core idea
 
-Every 5 minutes the bot scans all Bybit USDT perpetual pairs, identifies the single highest-quality trending coin, and enters a small leveraged position. A take-profit order is placed at the nearest structural resistance (long) or support (short) level, pulled back slightly from the level for safety. If the trade goes right, the TP fills automatically and the cycle ends. If it doesn't, Gridient takes over.
+Every 5 minutes the bot scans all Bybit USDT perpetual pairs, identifies the single highest-quality trending coin that is moving in harmony with BTC's macro direction, and enters a small leveraged position via a pullback limit order — buying dips in uptrends, selling rips in downtrends. A take-profit order is placed at the nearest recent structural resistance (long) or support (short) level, pulled back slightly from the level for safety. If the trade goes right, the TP fills automatically and the cycle ends. If it doesn't, Gridient takes over. After a cycle-stop emergency exit, the bot enters a mandatory cooldown before taking another trade.
 
 **The goal is simple: get the entry right so often that Gridient rarely needs to do its job.**
 
@@ -22,7 +24,7 @@ The bot is designed for a **$100 account** with `ORDER_SIZE_PCT = 0.25`. This me
 
 This is intentionally tiny. Here's why it matters:
 
-- **DCA rescue affordability.** With `MAX_DCA_BUDGET_PCT = 15`, the rescue grid can deploy up to 15% of the wallet balance across rescue tiers. On a $100 account that's $15 — 60× the initial margin — and it scales automatically as the account grows or shrinks.
+- **Gridient rescue affordability.** With `MAX_DCA_BUDGET_PCT = 15`, Gridient can deploy up to 15% of the wallet balance across rescue tiers. On a $100 account that's $15 — 60× the initial margin — and it scales automatically as the account grows or shrinks.
 - **Cycle stop room.** With a 10% cycle stop (`CYCLE_STOP_PCT = 10.0`), the account can absorb a $10 adverse swing before the emergency exit fires. That's 40× the initial margin — a very wide buffer relative to the position size.
 - **Compounding stays intact.** Because each loss is so small in absolute terms, a bad cycle doesn't materially impair the account's ability to run the next cycle at the same capacity.
 
@@ -105,11 +107,9 @@ The most important risk control is **not entering bad trades in the first place*
 
 ### Layer 2 — Gridient (secondary defence)
 
-Gridient (Grid + Gradient) is the unified rescue system. Every 15 minutes while a position is open, the Position Manager deploys a rescue grid of DCA limit orders at geometric ATR distances below the mark (long) or above (short). Each DCA order carries its own embedded take-profit, and all geometry scales dynamically with a continuously computed reversal risk factor.
+Gridient (Grid + Gradient) is the unified rescue system. Every 15 minutes while a position is open, the Position Manager deploys DCA limit orders at geometric ATR distances below the mark (long) or above (short). When the trade goes against entry, these orders average down the cost basis. As price recovers, the staggered TP ladder exits the position layer by layer.
 
-#### DCA rescue grid
-
-When the trade goes against entry, the PM places limit orders that average down the cost basis. As price recovers, the staggered TP ladder exits the position layer by layer.
+Each DCA order carries its own embedded take-profit positioned at a geometric ATR distance, and all geometry scales dynamically with a continuously computed reversal risk factor.
 
 Key parameters:
 - `MAX_DCA_TIERS = 3` — maximum rescue tiers
@@ -185,6 +185,18 @@ Screener → Selector → Order placed → TP fills → Cycle ends cleanly
 The PM is only active when price moves against the entry. The goal is to make entries precise enough that this is the exception, not the rule.
 
 How to measure this: track `cycle_log.csv`. If the majority of outcomes are `TP_HIT`, the strategy is working as intended. If `CYCLE_STOP` events appear regularly, the entry gates need tightening.
+
+---
+
+## Post-cycle-stop cooldown (v3)
+
+After a CYCLE_STOP emergency exit, the bot writes a `cooldown.json` file and **skips the next `COOLDOWN_CYCLES` 5-minute ticks** before it can place another trade. Default is 2 cycles (10 minutes of mandatory silence).
+
+This exists for one reason: a market that just triggered a cycle stop is likely still hostile. Jumping straight back in is revenge trading. The cooldown forces a pause — by the time it expires, the next screener run will see fresh candles and a potentially different market structure.
+
+The cooldown file lives at `logs/cooldown.json` and is automatically cleaned up when it expires. If a cycle stop fires, you'll see `🧊  Cooldown set` in the PM output and `🧊  Cooldown from CYCLE_STOP` in subsequent looper ticks.
+
+Set `COOLDOWN_CYCLES = 0` in config to disable this feature entirely.
 
 ---
 
@@ -293,6 +305,24 @@ TP_PULLBACK_PCT  = 15.0    # Pull TP this % closer to entry before checking MIN_
 # This threshold controls how much better (in ROM/min) a longer tier must be to displace scalp.
 TIER_UPGRADE_THRESHOLD = 1.5   # 1.5 = longer tier needs 50% more ROM/min to win
 
+# ── v3: Screener quality controls ──────────────────────
+MIN_SCREENER_SCORE = 0.30  # Minimum composite score for a coin to be tradeable.
+                            # If the top coin scores below this, the cycle is skipped.
+REGIME_BONUS_ENABLED = True  # Boost screener scores for coins moving in BTC's direction.
+                             # BULLISH regime → coins with EMA9>EMA21 + price>VWAP get a bonus.
+MIN_BTC_ADX    = 18         # Skip the cycle if BTC 1h ADX is below this.  Set to 0 to disable.
+
+# ── v3: Pullback entry ─────────────────────────────────
+PULLBACK_ENTRY_ENABLED = True  # Place limit orders at VWAP/EMA21 midpoint instead of
+                                # entering at current close. Buys dips, sells rips.
+
+# ── v3: Directional confidence ─────────────────────────
+ADX_DIRECTIONAL_CONFIDENCE = True  # ADX only gives full confidence points when the
+                                    # coin's EMA9/21 stack supports the trade direction.
+
+# ── v3: Post-cycle-stop cooldown ───────────────────────
+COOLDOWN_CYCLES = 2  # Skip this many 5-min cycles after a CYCLE_STOP emergency exit.
+
 # Pair blacklist — never selected as a candidate, still used for regime analysis
 BLACKLISTED_PAIRS = ["BTCUSDT"]
 
@@ -303,7 +333,7 @@ SKIP_CHOPPY_REGIME = False # True = skip the cycle entirely in CHOPPY BTC regime
 # Cycle stop-loss — 10% of account, not 5%
 CYCLE_STOP_PCT   = 10.0    # Exit everything if equity drops this % from cycle start
 
-# DCA rescue grid
+# Gridient grid
 MAX_DCA_TIERS      = 3     # Max rescue tiers
 MAX_DCA_BUDGET_PCT = 15.0  # Max total margin deployed to DCA tiers as % of wallet balance
 
@@ -377,7 +407,7 @@ Every 5 minutes:
 
 ## Screener
 
-Four-stage pipeline that reduces 600+ pairs to the top 5 candidates using the minimum API calls at each stage.
+Four-stage pipeline that reduces 600+ pairs to the top 5 candidates using the minimum API calls at each stage. **v3 adds regime-directional scoring, a minimum-quality floor, and a BTC macro-trend filter** so the bot only trades when conditions are actually favourable.
 
 **Stage 0 — Ticker pre-filter (1 API call total)**
 Single `get_all_tickers` call. Hard cuts on price, 24h volume ($30M min), open interest ($5M min), and price change (0.3%–20%). Surviving coins scored on volume, change %, OI, and spread.
@@ -390,6 +420,12 @@ Live orderbook. Minimum $50K depth each side, spread ≤ 0.05%.
 
 **Stage 3 — Gate 3: Trend + composite score (2 calls per coin)**
 ADX ≥ 18 on 15m and 1h. Composite score weights: ADX 15m (24%), volume spike (20%), BB squeeze (20%), RSI neutrality (16%), ADX 5m (20%).
+
+**v3: Regime-directional bonus** — When `REGIME_BONUS_ENABLED` is enabled, coins whose EMA9/21 stack and VWAP position align with the BTC regime direction receive a bonus of up to +0.10 on their composite score. BULLISH regime: coins with EMA9 > EMA21 (bullish) and price > VWAP get the boost. BEARISH regime: coins with EMA9 < EMA21 (bearish) and price < VWAP get the boost. CHOPPY regime: no bonus (direction is ambiguous). This means the screener actively prefers coins already moving the way the bot will trade, rather than just picking the strongest mover regardless of direction.
+
+**v3: Minimum score threshold** — If the top-ranked coin's composite score is below `MIN_SCREENER_SCORE` (default 0.30), the entire cycle is skipped. No trade in weak conditions is better than a 50/50 dice roll.
+
+**v3: BTC macro-trend filter** — If BTC's 1h ADX is below `MIN_BTC_ADX` (default 18), the screener returns empty immediately. No macro trend in the market leader means altcoin direction is unreliable — the bot sits out rather than guessing.
 
 Top 5 scores saved to `screener_output.json`.
 
@@ -409,7 +445,7 @@ Top 5 scores saved to `screener_output.json`.
 | BEARISH | SHORT (locked) |
 | CHOPPY | Live orderbook: bid-heavy → LONG, ask-heavy → SHORT, neutral → LONG. Or skipped entirely if `SKIP_CHOPPY_REGIME = True`. |
 
-**Entry:** Current close price (from the reused snapshot).
+**v3: Pullback entry —** When `PULLBACK_ENTRY_ENABLED` is enabled, instead of entering at the current close, the bot places limit orders at a pullback target: the midpoint between VWAP and EMA21, clamped to at most 0.3× ATR from the current price and never beyond the nearest swing level. For LONG this means buying the dip toward fair value; for SHORT it means selling the rip. If the price is already near VWAP/EMA21 (within 0.15× ATR), the entry stays at the current close — no pullback needed. The entry source (current close or pullback target) is recorded in `decision.json` for auditability.
 
 **Entry-quality gates — run before any TP or leverage math, any failure is a hard SKIP:**
 
@@ -421,8 +457,9 @@ Top 5 scores saved to `screener_output.json`.
 | Volume spike | Skip if volume spike < `1.3×` — required, not just scored |
 | Structural proximity | Skip if entry is more than `0.4× ATR` from the nearest swing level |
 
-**Raw TP:** Nearest structural level beyond `0.8× ATR` from entry:
-1. Nearest swing high (LONG) or swing low (SHORT)
+**v3: Raw TP with recency filtering —** The TP selection is unchanged in its priority chain (swing level → BB band → ATR fallback), but swing levels older than 30 15m candles (~7.5 hours) are now filtered out as stale. A swing level from 50 candles ago may not represent the current market structure — the bot falls through to BB or ATR targets instead of anchoring a trade to an irrelevant level.
+
+1. Nearest **recent** swing high (LONG) or swing low (SHORT)
 2. Bollinger Band upper/lower
 3. `1.2× ATR` fallback
 
@@ -449,15 +486,18 @@ if rom_pct < tier_min_rom → SKIP
 
 **Confidence score (0–100):**
 
-| Check | Points |
-|---|---|
-| ADX 15m > 25 | 20 (10 if 18–25) |
-| RSI aligned with direction | 20 (10 partial) |
-| EMA9 > EMA21 (LONG) or < (SHORT) | 15 |
-| Price on correct side of VWAP | 15 |
-| Volume spike > 1.5× | 15 (8 if 1.2–1.5×) |
-| BB squeeze intensity > 0.3 | 10 (5 if 0.1–0.3) |
-| 1h EMA stack aligned | 5 |
+When `ADX_DIRECTIONAL_CONFIDENCE` is enabled (v3 default), ADX points are context-aware — strong trend strength only counts for full points if the coin's own EMA9/21 stack also supports the trade direction:
+
+| Check | Points (aligned) | Points (against direction) |
+|---|---|---|
+| ADX 15m > 25 | 20 | 5 |
+| ADX 15m 18–25 | 10 | 3 |
+| RSI aligned with direction | 20 (10 partial) | same |
+| EMA9 > EMA21 (LONG) or < (SHORT) | 15 | — |
+| Price on correct side of VWAP | 15 | — |
+| Volume spike > 1.5× | 15 (8 if 1.2–1.5×) | same |
+| BB squeeze intensity > 0.3 | 10 (5 if 0.1–0.3) | same |
+| 1h EMA stack aligned | 5 | same |
 
 If estimated RR < 1.5, confidence is penalised −15 points.
 Counter-regime trades require confidence ≥ 70 instead of 55.
@@ -583,6 +623,48 @@ Opens at `http://localhost:5000`. Read-only — never touches positions or order
 
 ---
 
+## Profitability expectations (v3)
+
+### The strategy bet, restated
+
+This bot bets on one thing: that screening the entire altcoin market every 5 minutes, filtered by BTC macro regime, can consistently identify a coin that will move a single structural level in the trade direction before it reverses. It compounds this bet by entering on pullbacks to fair value (better price = closer TP) and by refusing to trade when conditions are ambiguous (min score, BTC ADX filter, cooldown).
+
+When this bet is correct — TP fills cleanly. When it's wrong — Gridient averages down and waits for a bounce. At $0.25 margin per trade, the probability of blowing through 3 DCA tiers and the 10% cycle stop on a $100 account is very low (the coin would need a sustained >13% adverse move with no bounce — rare for a coin that passed the screener's liquidity and volatility gates).
+
+### What the v3 improvements do
+
+| Change | Impact |
+|---|---|
+| Regime-directional screener bonus | Fewer "fighting the coin's own trend" entries |
+| Minimum screener score | No trades on low-conviction setups |
+| BTC ADX macro filter | No trades when the market leader has no trend |
+| Pullback entry on VWAP/EMA dips | Closer TP = higher fill probability per trade |
+| TP recency filtering | No more anchoring to stale levels from hours ago |
+| Directional ADX confidence | Strong trend ≠ good trade unless direction matches |
+| Post-cycle-stop cooldown | No re-entering a hostile market immediately |
+
+### What you should expect
+
+**On a $100 testnet account:**
+
+- **Trades per day:** 3–10 in normal markets, 0–3 in weak markets, 8–20 in strong trending markets
+- **Win rate (TP_HIT):** 55–70% of entries should hit TP cleanly without Gridient intervention
+- **Cycle-stop events:** Should be rare (<10% of cycles). If >20%, entry gates need tightening
+- **Daily PnL:** Cents, not dollars. At 0.25% margin, a winning trade nets ~$0.05–0.08. This is a proof-of-concept size.
+
+**The real question is not whether you'll get rich on $100 — it's whether the strategy proves itself.** If it does, scaling to a $1,000 or $10,000 account with the same 0.25% risk per trade changes the math from "cents per day" to "dollars per day" without changing the strategy logic at all.
+
+**Things that can derail profitability:**
+
+1. The screener can't find trending coins → many skipped cycles, low activity
+2. Pullback entries don't fill → price keeps running without you; missed profit
+3. Gridient fires frequently → entry quality is poor; revisit screener thresholds
+4. Fees on low-margin trades → even with limit-TP exits, the taker entry fee is real; consider maker-only entry as a future optimization
+
+**Bottom line:** v3 is a well-armored version of the strategy with multiple layers of "don't trade unless it's worth it." The edge is theoretical — no backtest or live track record exists yet. The bot is a reasoned hypothesis, not a proven system. Run it on testnet, watch `cycle_log.csv`, and let the data tell you if the hypothesis holds.
+
+---
+
 ## Disclaimer
 
-No stop-loss on individual trades. The DCA rescue grid and cycle stop guard are the only risk controls. A sudden sustained move can trigger the cycle stop or, in extreme cases, approach account depletion before the PM runs. Always test on Testnet first. Never deploy funds you cannot afford to lose.
+No stop-loss on individual trades. The Gridient grid and cycle stop guard are the only risk controls. A sudden sustained move can trigger the cycle stop or, in extreme cases, approach account depletion before the PM runs. Always test on Testnet first. Never deploy funds you cannot afford to lose.

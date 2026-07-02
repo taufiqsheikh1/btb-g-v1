@@ -23,5 +23,8 @@ CYCLE_LOG        = os.path.join(LOGS, "cycle_log.csv")
 PNL_HISTORY      = os.path.join(LOGS, "pnl_history.json")
 PNL_DB           = os.path.join(LOGS, "pnl.db")
 
+# ── Cooldown state ────────────────────────────────────────────────────────────
+COOLDOWN         = os.path.join(LOGS, "cooldown.json")    # pm → looper
+
 # ── Legacy alias (keeps dashboard and pnl.py working without changes) ─────────
 GEMINI_DECISION  = DECISION

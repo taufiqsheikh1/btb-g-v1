@@ -54,7 +54,7 @@ import csv
 from datetime import datetime, timezone
 import config
 from core import exchange, indicators
-from paths import LAST_ORDER, DECISION, PM_HISTORY, PM_STATE, CYCLE_LOG
+from paths import LAST_ORDER, DECISION, PM_HISTORY, PM_STATE, CYCLE_LOG, COOLDOWN
 
 # ---------------------------------------------------------------------------
 # CONFIGURATION
@@ -64,6 +64,7 @@ MAX_DCA_TIERS        = int(getattr(config, "MAX_DCA_TIERS",      3))
 MAX_DCA_BUDGET_PCT   = float(getattr(config, "MAX_DCA_BUDGET_PCT", 15.0))
 CYCLE_STOP_PCT       = float(getattr(config, "CYCLE_STOP_PCT",     5.0))
 GEO_RATIO            = float(getattr(config, "GEO_RATIO",          1.5))
+COOLDOWN_CYCLES      = int(getattr(config, "COOLDOWN_CYCLES",      2))
 
 DCA_MIN_DISTANCE_ATR = 0.5   # Min ATR gap between mark and first DCA tier
 MIN_TP_PROFIT_ATR    = 0.3   # Min ATR profit distance on every DCA TP
@@ -71,6 +72,25 @@ TP_RECALIBRATE_S     = 3600  # Hourly TP recalibration
 TP_MIN_UNITS         = 2     # Skip standalone TP recalibration below this many units
 
 TP_PULLBACK_RATIO_MAX = 0.40   # Max fraction of TP distance to pull back toward entry
+
+
+def _write_cooldown():
+    """Write a cooldown file that prevents the looper from starting a new
+    trade for COOLDOWN_CYCLES × 5 minutes after a CYCLE_STOP."""
+    if COOLDOWN_CYCLES <= 0:
+        return
+    cooldown_s = COOLDOWN_CYCLES * 300
+    state = {
+        "cooldown_until": time.time() + cooldown_s,
+        "reason": "CYCLE_STOP",
+        "cycles": COOLDOWN_CYCLES,
+    }
+    try:
+        with open(COOLDOWN, "w") as f:
+            json.dump(state, f)
+        print(f"    🧊  Cooldown set — no new trades for {COOLDOWN_CYCLES} cycle(s).")
+    except Exception as e:
+        print(f"    ⚠️  Could not write cooldown file: {e}")
 
 
 def get_dynamic_spacing_multiplier(reversal_risk):
@@ -272,7 +292,7 @@ def _replace_grid(symbol, side, position_idx, open_dca_orders,
     price with an embedded TP at the same geometric ATR distance from the
     tier's own entry, pulled back by Gridient.
     """
-    print("Replacing DCA rescue grid (geometric Gridient) ...")
+    print("Replacing Gridient grid ...")
 
     for o in open_dca_orders:
         try:
@@ -506,6 +526,7 @@ def execute_strategy(reversal_risk=0.0, risk_signals=None):
             _log_cycle(symbol, "CYCLE_STOP", cycle_start_balance, current_equity,
                        round(current_equity - cycle_start_balance, 4),
                        reversal_risk=reversal_risk, risk_adjusted=(reversal_risk > 0))
+            _write_cooldown()
             return
         else:
             print(f"    Within limit.")

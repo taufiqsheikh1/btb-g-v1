@@ -110,6 +110,26 @@ ROM_TARGET_PCT      = float(getattr(config, "ROM_TARGET_PCT",      35.0))
 SKIP_CHOPPY_REGIME  = bool(getattr(config, "SKIP_CHOPPY_REGIME",   False))
 BLACKLISTED_PAIRS   = set(getattr(config, "BLACKLISTED_PAIRS",     ["BTCUSDT"]))
 
+# ── Entry quality improvements ────────────────────────────────────────────────
+PULLBACK_ENTRY_ENABLED     = bool(getattr(config, "PULLBACK_ENTRY_ENABLED", True))
+ADX_DIRECTIONAL_CONFIDENCE = bool(getattr(config, "ADX_DIRECTIONAL_CONFIDENCE", True))
+
+# Pullback entry: max distance (in ATR units) to place the limit order below/above current close
+PULLBACK_MAX_ATR            = 0.3
+# Pullback entry: if current close is within this ATR distance of VWAP/EMA21, don't pull back
+PULLBACK_SKIP_NEAR_ATR      = 0.15
+# Pullback entry: don't place limit below the nearest swing level minus this safety margin
+PULLBACK_SWING_BUFFER_ATR   = 0.05
+
+# TP recency: swing levels older than this many 15m candles are considered stale
+TP_LEVEL_MAX_AGE_CANDLES    = 30
+# TP recency: if a stale level is selected, pull the TP back extra (fraction of TP_PULLBACK_PCT)
+TP_STALE_EXTRA_PULLBACK     = 0.50  # 50% more pullback beyond the normal pullback
+
+# Directional confidence: ADX points when EMA9/21 stack fights the trade direction
+CONF_ADX_STRONG_AGAINST     = 5    # ADX > 25 but EMA stack opposes direction
+CONF_ADX_WEAK_AGAINST       = 3    # ADX 18-25 but EMA stack opposes direction
+
 
 # ── DIRECTION ──────────────────────────────────────────────────────────────────
 
@@ -232,6 +252,32 @@ def check_structural_proximity(direction, entry, snap, atr):
 
 # ── TP SELECTION ───────────────────────────────────────────────────────────────
 
+def _is_swing_level_stale(level, candles_15m, atr):
+    """
+    Return True if `level` was last touched more than TP_LEVEL_MAX_AGE_CANDLES
+    candles ago.  Levels from the distant past are less likely to act as real
+    support/resistance today.
+    """
+    if not candles_15m or not atr:
+        return True  # Can't verify → assume stale, fall through to BB/ATR
+    tolerance = atr * 0.10
+    newest_index = -1
+    for i, c in enumerate(reversed(candles_15m)):
+        if abs(c["high"] - level) < tolerance or abs(c["low"] - level) < tolerance:
+            newest_index = i
+            break
+    if newest_index < 0:
+        return True
+    return newest_index > TP_LEVEL_MAX_AGE_CANDLES
+
+
+def _filter_stale_levels(levels, candles_15m, atr):
+    """Return only levels that are not stale (touched recently)."""
+    if not levels:
+        return []
+    return [l for l in levels if not _is_swing_level_stale(l, candles_15m, atr)]
+
+
 def _above(price, levels, min_dist):
     """Nearest level strictly above price + min_dist."""
     c = [l for l in levels if l > price + min_dist]
@@ -247,12 +293,15 @@ def select_raw_tp(entry, direction, snap):
     """
     Returns (raw_tp, source_label).
     Priority: swing level → BB band → 1.2x ATR fallback.
+    Swing levels older than TP_LEVEL_MAX_AGE_CANDLES candles are filtered out.
     """
     atr      = snap.get("atr_15m") or (entry * 0.005)
     min_dist = atr * MIN_TP_ATR_MULT
+    candles  = snap.get("candles_15m", [])
 
     if direction == "LONG":
-        tp = _above(entry, snap.get("swing_highs", []), min_dist)
+        fresh_highs = _filter_stale_levels(snap.get("swing_highs", []), candles, atr)
+        tp = _above(entry, fresh_highs, min_dist)
         if tp:
             return tp, f"swing high {tp}"
         bb = snap.get("bb_upper")
@@ -261,7 +310,8 @@ def select_raw_tp(entry, direction, snap):
         tp = round(entry + atr * 1.2, 8)
         return tp, f"ATR x1.2 fallback"
     else:
-        tp = _below(entry, snap.get("swing_lows", []), min_dist)
+        fresh_lows = _filter_stale_levels(snap.get("swing_lows", []), candles, atr)
+        tp = _below(entry, fresh_lows, min_dist)
         if tp:
             return tp, f"swing low {tp}"
         bb = snap.get("bb_lower")
@@ -288,6 +338,61 @@ def apply_tp_pullback(entry, raw_tp, direction):
         return round(entry - move + pull, 8)
 
 
+# ── PULLBACK ENTRY ─────────────────────────────────────────────────────────────
+
+def compute_pullback_entry(direction, snap, atr):
+    """
+    Compute a limit entry price that targets a pullback toward fair value
+    instead of entering at the current close.
+
+    For LONG: target the midpoint between VWAP and EMA21, clamped to [close - 0.3 ATR,
+              nearest swing low + 0.05 ATR].  Only applied when both VWAP and EMA21
+              are below the current close (i.e. price is extended, waiting on a dip).
+    For SHORT: mirror above (target above close, clamped to nearest swing high).
+
+    Returns (entry_price, source_label).  If pullback isn't applicable (VWAP/EMA
+    missing or already near current price), returns the current close unchanged.
+    """
+    close = snap.get("close")
+    vwap  = snap.get("vwap_15m")
+    e21   = snap.get("ema21_15m")
+    if not vwap or not e21 or not atr:
+        return close, "current close (no VWAP/EMA data)"
+
+    if direction == "LONG":
+        if vwap >= close or e21 >= close:
+            return close, "current close (VWAP/EMA21 above price, no dip to buy)"
+        mid = (vwap + e21) / 2
+        if (close - mid) < atr * PULLBACK_SKIP_NEAR_ATR:
+            return close, "current close (already near VWAP/EMA)"
+        target = max(mid, close - atr * PULLBACK_MAX_ATR)
+        lows = snap.get("swing_lows", [])
+        if lows:
+            nearest_low = max(l for l in lows if l < close) if any(l < close for l in lows) else None
+            if nearest_low:
+                floor = nearest_low + atr * PULLBACK_SWING_BUFFER_ATR
+                target = max(target, floor)
+        if target >= close:
+            return close, "current close (pullback target above entry)"
+        return round(target, 8), f"pullback ${target:.6f} (VWAP/EMA dip)"
+    else:
+        if vwap <= close or e21 <= close:
+            return close, "current close (VWAP/EMA21 below price, no rip to sell)"
+        mid = (vwap + e21) / 2
+        if (mid - close) < atr * PULLBACK_SKIP_NEAR_ATR:
+            return close, "current close (already near VWAP/EMA)"
+        target = min(mid, close + atr * PULLBACK_MAX_ATR)
+        highs = snap.get("swing_highs", [])
+        if highs:
+            nearest_high = min(h for h in highs if h > close) if any(h > close for h in highs) else None
+            if nearest_high:
+                ceiling = nearest_high - atr * PULLBACK_SWING_BUFFER_ATR
+                target = min(target, ceiling)
+        if target <= close:
+            return close, "current close (pullback target below entry)"
+        return round(target, 8), f"pullback ${target:.6f} (VWAP/EMA rip)"
+
+
 # ── CONFIDENCE ─────────────────────────────────────────────────────────────────
 
 def score_confidence(direction, snap):
@@ -296,6 +401,9 @@ def score_confidence(direction, snap):
 
     Points:
       ADX 15m > 25          20 pts  (10 pts if 18-25)
+        — When ADX_DIRECTIONAL_CONFIDENCE is enabled, full points only if
+          the coin's EMA9/21 stack also supports the trade direction.
+          Strong ADX against the direction = only 5 pts (3 weak).
       RSI momentum aligned  20 pts  (10 pts partial)
       EMA9/21 stack         15 pts
       Price vs VWAP         15 pts
@@ -306,9 +414,22 @@ def score_confidence(direction, snap):
     """
     s = 0
 
+    # ── ADX (directional when enabled) ───────────────────────────────────
     adx = snap.get("adx_15m")
-    if adx and adx > 25:   s += 20
-    elif adx and adx > 18: s += 10
+    e9  = snap.get("ema9_15m")
+    e21 = snap.get("ema21_15m")
+    ema_aligned = (e9 and e21 and
+                   ((direction == "LONG" and e9 > e21) or
+                    (direction == "SHORT" and e9 < e21)))
+
+    if ADX_DIRECTIONAL_CONFIDENCE:
+        if adx and adx > 25:
+            s += 20 if ema_aligned else CONF_ADX_STRONG_AGAINST
+        elif adx and adx > 18:
+            s += 10 if ema_aligned else CONF_ADX_WEAK_AGAINST
+    else:
+        if adx and adx > 25:   s += 20
+        elif adx and adx > 18: s += 10
 
     rsi = snap.get("rsi_15m")
     if rsi:
@@ -317,8 +438,6 @@ def score_confidence(direction, snap):
         elif direction == "LONG"  and rsi > 45: s += 10
         elif direction == "SHORT" and rsi < 55: s += 10
 
-    e9  = snap.get("ema9_15m")
-    e21 = snap.get("ema21_15m")
     if e9 and e21:
         if   direction == "LONG"  and e9 > e21: s += 15
         elif direction == "SHORT" and e9 < e21: s += 15
@@ -548,8 +667,16 @@ def run():
     # screener for this exact coin, seconds ago. Re-fetching here would be a
     # duplicate set of kline/orderbook calls for no benefit.
     snap  = best
-    entry = snap["close"]
-    atr   = snap.get("atr_15m") or (entry * 0.005)
+    close = snap["close"]
+    atr   = snap.get("atr_15m") or (close * 0.005)
+
+    # ── Entry price: pullback target or current close ────────────────────────────
+    if PULLBACK_ENTRY_ENABLED:
+        entry, entry_src = compute_pullback_entry(direction, snap, atr)
+        print(f"\n📥  Pullback entry check: {entry_src}")
+    else:
+        entry     = close
+        entry_src = "current close"
 
     # ── Entry-quality gates ────────────────────────────────────────────────────────
     gates = [
@@ -667,6 +794,7 @@ def run():
         "symbol":             symbol,
         "direction":          direction,
         "entry":              entry,
+        "entry_source":       entry_src,
         "tp":                 safe_tp,
         "raw_tp":             raw_tp,
         "tp_source":          tp_src,
@@ -708,7 +836,7 @@ def run():
     print(f"{'═'*54}")
     print(f"  Symbol     : {symbol}")
     print(f"  Direction  : {direction}  ({dir_src})")
-    print(f"  Entry      : {entry}")
+    print(f"  Entry      : {entry}  ({entry_src})")
     print(f"  Raw TP     : {raw_tp}  ({tp_src})")
     print(f"  Safe TP    : {safe_tp}  ({TP_PULLBACK_PCT}% pullback applied)")
     print(f"  Tier       : {chosen_tier['name'].upper() if chosen_tier else 'FALLBACK'}  "

@@ -16,10 +16,12 @@ Stop:
 
 import time
 import traceback
+import os
 from datetime import datetime, timezone
 
 from core import exchange, screener, risk_score
 from flow import selector, order, pm
+from paths import COOLDOWN
 
 # ── Timing ────────────────────────────────────────────────────────────────────
 CHECK_INTERVAL_S = 5 * 60    # How often to check position / run pipeline
@@ -41,6 +43,25 @@ def sleep_until_next_tick(interval_s):
     wake  = now + delta
     print(f"  ⏳  Next tick in {int(delta)}s  ({datetime.fromtimestamp(wake, tz=timezone.utc).strftime('%H:%M:%S UTC')})")
     time.sleep(delta)
+
+
+def _check_cooldown():
+    """Return (is_cooling_down, reason) by checking the cooldown.json file."""
+    try:
+        import json
+        if not os.path.exists(COOLDOWN):
+            return False, ""
+        with open(COOLDOWN) as f:
+            state = json.load(f)
+        until = state.get("cooldown_until", 0)
+        if time.time() < until:
+            remaining = int(until - time.time())
+            return True, f"Cooldown from {state.get('reason','?')} — {remaining}s remaining"
+        # Cooldown expired — clean up
+        os.remove(COOLDOWN)
+        return False, ""
+    except Exception:
+        return False, ""
 
 
 # ── Pipeline ──────────────────────────────────────────────────────────────────
@@ -160,7 +181,12 @@ def run():
             else:
                 print(f"  🟢  No active position.")
                 last_reversal_risk = 0.0  # Reset when position closes
-                run_pipeline()
+
+                cooling, reason = _check_cooldown()
+                if cooling:
+                    print(f"  🧊  {reason}")
+                else:
+                    run_pipeline()
 
         except KeyboardInterrupt:
             raise

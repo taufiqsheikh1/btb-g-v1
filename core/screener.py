@@ -38,6 +38,15 @@ MIN_PRICE               = 0.000_01     # Hard cut: dust coins
 # bot's micro position sizing, so it's excluded from candidate selection here.
 BLACKLISTED_PAIRS       = set(getattr(config, "BLACKLISTED_PAIRS", ["BTCUSDT"]))
 
+# ── Entry-quality config from config.py ────────────────────────────────────────
+MIN_SCREENER_SCORE      = float(getattr(config, "MIN_SCREENER_SCORE", 0.30))
+REGIME_BONUS_ENABLED    = bool(getattr(config, "REGIME_BONUS_ENABLED", True))
+MIN_BTC_ADX             = float(getattr(config, "MIN_BTC_ADX", 18.0))
+
+# Regime bonus weight: added to composite score when the coin's short-term
+# trend aligns with BTC regime direction.  Two sub-components worth 0.05 each.
+REGIME_BONUS_MAX = 0.10
+
 # Gate 1 (orderbook — called only for pre-filter survivors)
 MIN_ORDERBOOK_DEPTH     = 50_000       # $50K each side
 MAX_SPREAD_PCT          = 0.05         # 0.05% of price
@@ -311,11 +320,16 @@ def gate3_trend(adx_15, adx_1h):
 
 # ── COMPOSITE SCORE ───────────────────────────────────────────────────────────
 
-def composite_score(adx_15, vol_spike, bb_intensity, rsi, adx_5m=None):
+def composite_score(adx_15, vol_spike, bb_intensity, rsi, adx_5m=None,
+                    regime="CHOPPY", ema9=None, ema21=None, above_vwap=None):
     """
     Normalized weighted score 0-1.
     Base weights (no 5m data): ADX 0.30 | Volume spike 0.25 | BB squeeze 0.25 | RSI neutrality 0.20
     With 5m ADX: weights scale down proportionally to make room for a 0.20 bonus, keeping total = 1.0.
+
+    When REGIME_BONUS_ENABLED is True, an extra bonus is added for coins whose
+    short-term trend (EMA9/21 stack + VWAP position) aligns with the BTC regime
+    direction.  This favours coins already moving the way the bot will trade.
     """
     adx_norm    = min(max((adx_15 - 18) / 42, 0), 1) if adx_15 else 0
     vol_norm    = min(max((vol_spike - 1) / 4, 0), 1) if vol_spike else 0
@@ -338,12 +352,32 @@ def composite_score(adx_15, vol_spike, bb_intensity, rsi, adx_5m=None):
             bb_norm  * 0.25 +
             rsi_norm * 0.15
         )
+
+    # ── Regime-directional bonus ────────────────────────────────────────────
+    if REGIME_BONUS_ENABLED and regime != "CHOPPY":
+        bonus = 0.0
+        ema_ok = ema9 is not None and ema21 is not None
+        vwap_ok = above_vwap is not None
+
+        if regime == "BULLISH":
+            if ema_ok and ema9 > ema21:
+                bonus += 0.05
+            if vwap_ok and above_vwap:
+                bonus += 0.05
+        elif regime == "BEARISH":
+            if ema_ok and ema9 < ema21:
+                bonus += 0.05
+            if vwap_ok and not above_vwap:
+                bonus += 0.05
+
+        score += min(bonus, REGIME_BONUS_MAX)
+
     return round(score, 4)
 
 
 # ── ANALYZE COIN ──────────────────────────────────────────────────────────────
 
-def analyze_coin(symbol):
+def analyze_coin(symbol, regime="CHOPPY"):
     # ── Fetch 15m first — needed for gate 2 (ATR) ─────────────────────────
     time.sleep(0.2)   # pace after gate1 orderbook call
     try:
@@ -384,7 +418,11 @@ def analyze_coin(symbol):
 
     score = composite_score(snap["adx_15m"], snap["vol_spike"],
                             snap["bb_squeeze_intensity"], snap["rsi_15m"],
-                            snap["adx_5m"])
+                            snap["adx_5m"],
+                            regime=regime,
+                            ema9=snap.get("ema9_15m"),
+                            ema21=snap.get("ema21_15m"),
+                            above_vwap=snap.get("above_vwap"))
 
     return {
         "symbol":       symbol,
@@ -428,6 +466,25 @@ def analyze_coin(symbol):
 def run():
     btc = get_btc_regime()
     print()
+
+    # ── BTC regime quality: skip cycle if BTC itself has no trend ────────
+    if MIN_BTC_ADX > 0 and btc.get("adx_1h") not in (None, "N/A"):
+        try:
+            btc_adx = float(btc["adx_1h"])
+            if btc_adx < MIN_BTC_ADX:
+                print(f"⛔  BTC ADX 1h = {btc_adx} < {MIN_BTC_ADX} — "
+                      f"no macro trend, skipping cycle.\n")
+                output = {
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "btc": btc,
+                    "coins": [],
+                    "skipped_reason": f"BTC ADX {btc_adx} below {MIN_BTC_ADX}",
+                }
+                with open(SCREENER_OUTPUT, "w") as f:
+                    json.dump(output, f, indent=2)
+                return []
+        except (ValueError, TypeError):
+            pass  # N/A or unparseable — proceed
 
     if btc["regime"] == "CHOPPY":
         print("⚠️   BTC is CHOPPY — screening anyway, Gemini will decide.\n")
@@ -478,7 +535,7 @@ def run():
                 continue
 
             passed_gate1 += 1
-            coin, fail_reason = analyze_coin(symbol)
+            coin, fail_reason = analyze_coin(symbol, btc["regime"])
             if coin is None:
                 if fail_reason == "gate2":
                     gate2_fail += 1
@@ -498,6 +555,12 @@ def run():
 
     results.sort(key=lambda x: x["score"], reverse=True)
     top = results[:TOP_N]
+
+    # ── Minimum score filter: if the top coin is below the floor, skip ────
+    if top and top[0]["score"] < MIN_SCREENER_SCORE:
+        print(f"\n⛔  Top coin score {top[0]['score']} below minimum "
+              f"{MIN_SCREENER_SCORE} — skipping cycle (no quality candidates).")
+        top = []
 
     passed = len(results)
     print(f"  Gate results:")
