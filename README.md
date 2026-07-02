@@ -24,7 +24,7 @@ The bot is designed for a **$100 account** with `ORDER_SIZE_PCT = 0.25`. This me
 
 This is intentionally tiny. Here's why it matters:
 
-- **Gridient rescue affordability.** With `MAX_DCA_BUDGET_PCT = 15`, Gridient can deploy up to 15% of the wallet balance across rescue tiers. On a $100 account that's $15 — 60× the initial margin — and it scales automatically as the account grows or shrinks.
+- **Gridient rescue affordability.** Each DCA tier uses the **same fixed margin** as the initial entry (`order_size_usd`). On a $100 account with 0.25% sizing, that's $0.25 per tier. With `MAX_DCA_TIERS = 3`, the worst-case total deployed is $1.00 (initial entry + 3 DCA tiers). The `MAX_DCA_BUDGET_PCT = 15` sets a hard cap ($15) that the cumulative total must never exceed — the budget is not dynamically split across tiers; it is a safety ceiling that, at current sizing, is never close to being reached. As the account grows, both the per-tier margin and the budget cap scale with it.
 - **Cycle stop room.** With a 10% cycle stop (`CYCLE_STOP_PCT = 10.0`), the account can absorb a $10 adverse swing before the emergency exit fires. That's 40× the initial margin — a very wide buffer relative to the position size.
 - **Compounding stays intact.** Because each loss is so small in absolute terms, a bad cycle doesn't materially impair the account's ability to run the next cycle at the same capacity.
 
@@ -113,7 +113,7 @@ Each DCA order carries its own embedded take-profit positioned at a geometric AT
 
 Key parameters:
 - `MAX_DCA_TIERS = 3` — maximum rescue tiers
-- `MAX_DCA_BUDGET_PCT = 15` — hard cap as % of current wallet balance (recomputed each PM cycle, measured in margin value without leverage)
+- `MAX_DCA_BUDGET_PCT = 15` — hard cap as % of current wallet balance (recomputed each PM cycle, measured in margin value without leverage). This is a ceiling, not a pool — each tier consumes the same fixed `order_size_usd` margin, and placement stops if the cumulative total would exceed this cap.
 - `GEO_RATIO = 1.5` — geometric progression ratio (each tier is 1.5× further than the previous)
 
 **Designed to be used rarely.** When Gridient fires frequently, entry quality has degraded — the screener thresholds or confidence floor should be reviewed.
@@ -556,7 +556,8 @@ The PM **always** cancels existing open DCA limit orders and deploys fresh ones 
    tier_2_distance = ATR × 0.5 × spacing_multiplier × GEO_RATIO²  (added cumulatively)
    ```
 4. For each DCA price, compute the embedded TP at the same geometric ATR distance above/below the DCA price, pulled back by `tp_pullback_ratio`
-5. Place each tier with its paired embedded TP, stopping when the next tier would exceed the computed budget
+5. **Place each tier with its paired embedded TP.** Every tier uses the **same fixed margin** (`order_size_usd`) as the initial entry — the budget is never subdivided. Placement stops if the cumulative total would exceed the budget ceiling, but with 3 tiers at $0.25 each this cap ($15 on a $100 account) is effectively unreachable.
+6. Each tier's quantity is computed as `notional = max(order_size_usd × leverage, $5.10)` divided by the tier's entry price, rounded to the instrument's step size.
 
 ### Hourly TP recalibration
 
