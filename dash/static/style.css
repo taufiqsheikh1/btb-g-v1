@@ -406,3 +406,159 @@ input[type="date"].micro-input::-webkit-calendar-picker-indicator {
   font-family: var(--mono); font-size: 10px;
   color: var(--muted); padding: 10px 20px; min-height: 16px;
 }
+
+/* ── Control strip (dashboard + live) ───────────────────────────────────────── */
+
+.control-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 20px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  text-decoration: none;
+  color: inherit;
+  cursor: pointer;
+  gap: 12px;
+}
+.control-strip:hover { background: #151517; }
+
+.cs-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.cs-dot {
+  width: 7px; height: 7px; border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--muted);
+}
+.cs-dot.looper-ok  { background: var(--positive); }
+.cs-dot.looper-off { background: var(--muted); }
+.cs-dot.looper-cool { background: #f59e0b; }
+
+.cs-status {
+  font-family: var(--mono); font-size: 11px;
+  font-weight: 600; color: var(--text); flex-shrink: 0;
+}
+
+.cs-sep {
+  color: var(--border); font-size: 12px; flex-shrink: 0;
+}
+
+.cs-info {
+  font-family: var(--mono); font-size: 10px;
+  color: var(--muted); white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis;
+}
+
+.cs-right {
+  flex-shrink: 0;
+}
+
+.cs-btn {
+  font-family: var(--mono); font-size: 10px; font-weight: 600;
+  padding: 4px 12px; border-radius: 4px; border: none;
+  cursor: pointer; color: var(--bg); min-width: 46px;
+  transition: background 0.15s;
+}
+.cs-btn:disabled { opacity: 0.4; cursor: default; }
+.cs-btn-start { background: var(--positive); }
+.cs-btn-start:hover:not(:disabled) { background: #d4e92b; }
+.cs-btn-stop  { background: var(--negative); }
+.cs-btn-stop:hover:not(:disabled)  { background: #e6323e; }
+
+/* ── Live page ───────────────────────────────────────────────────────────────── */
+
+.live-page { padding-bottom: 40px; }
+
+.page-label {
+  font-weight: 400; color: var(--muted); font-size: 11px;
+  letter-spacing: 0;
+}
+
+.back-link {
+  font-family: var(--mono); font-size: 11px;
+  color: var(--muted); text-decoration: none;
+}
+.back-link:hover { color: var(--text); }
+
+.live-status {
+  padding: 14px 20px;
+  border-bottom: 1px solid var(--border);
+}
+.live-status-row {
+  display: flex; align-items: center; gap: 10px;
+  margin-bottom: 6px;
+}
+
+.live-dot {
+  width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0;
+  background: var(--muted);
+}
+.live-dot.running { background: var(--positive); }
+.live-dot.stopped { background: var(--muted); }
+
+.live-status-text {
+  font-family: var(--mono); font-size: 13px; font-weight: 600;
+}
+.live-meta {
+  font-family: var(--mono); font-size: 10px; color: var(--muted);
+}
+
+.live-quick-stats {
+  font-family: var(--mono); font-size: 10px; color: var(--muted);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+
+.live-section {
+  padding: 16px 20px 0;
+}
+.live-section .section-label {
+  font-family: var(--sans); font-size: 11px; font-weight: 600;
+  color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em;
+  margin-bottom: 10px; display: block;
+}
+
+.live-card {
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 6px; padding: 12px 14px;
+  font-family: var(--mono); font-size: 11px; line-height: 1.6;
+  color: var(--text);
+}
+
+.live-table-wrap {
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 6px; overflow: hidden;
+}
+
+.live-table {
+  width: 100%; border-collapse: collapse;
+  font-family: var(--mono); font-size: 10px;
+}
+.live-table th {
+  text-align: left; padding: 8px 10px;
+  color: var(--muted); font-weight: 500;
+  border-bottom: 1px solid var(--border);
+}
+.live-table td {
+  padding: 6px 10px; border-bottom: 1px solid var(--border);
+}
+.live-table tr:last-child td { border-bottom: none; }
+
+.live-trade td { color: var(--positive); }
+.live-stop  td { color: var(--negative); }
+.live-cool  td { color: #f59e0b; }
+.live-error td { color: var(--negative); }
+
+.live-warn {
+  color: #f59e0b; font-weight: 600;
+}
+
+.live-refresh-status {
+  font-family: var(--mono); font-size: 10px;
+  color: var(--muted); padding: 20px; min-height: 16px;
+}

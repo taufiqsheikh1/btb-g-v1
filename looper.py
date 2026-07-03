@@ -36,7 +36,7 @@ def now_str():
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
 
-def sleep_until_next_tick(interval_s):
+def sleep_until_next_tick(interval_s, stop_event=None):
     """Sleep until the next wall-clock multiple of interval_s."""
     now   = time.time()
     delta = interval_s - (now % interval_s)
@@ -44,7 +44,12 @@ def sleep_until_next_tick(interval_s):
         delta += interval_s
     wake  = now + delta
     print(f"  ⏳  Next tick in {int(delta)}s  ({datetime.fromtimestamp(wake, tz=timezone.utc).strftime('%H:%M:%S UTC')})")
-    time.sleep(delta)
+    while delta > 0:
+        if stop_event and stop_event.is_set():
+            return
+        chunk = min(delta, 5)
+        time.sleep(chunk)
+        delta -= chunk
 
 
 def _check_cooldown():
@@ -148,7 +153,7 @@ def run_pipeline():
 
 # ── Main loop ─────────────────────────────────────────────────────────────────
 
-def run(force_now=False):
+def run(force_now=False, stop_event=None):
     print(f"\n{'═'*52}")
     print(f"  🤖  BTB-G Algo Looper started")
     print(f"  {now_str()}")
@@ -170,6 +175,9 @@ def run(force_now=False):
             time.sleep(_start_delta)
 
     while True:
+        if stop_event and stop_event.is_set():
+            print(f"  🛑  Looper stopped by dashboard.  {now_str()}")
+            break
         tick_start = time.time()
         _update_heartbeat()
         print(f"\n{'─'*52}")
@@ -234,7 +242,7 @@ def run(force_now=False):
             print("  Continuing to next tick …")
             _log_tick(False, "ERROR", str(e))
 
-        sleep_until_next_tick(CHECK_INTERVAL_S)
+        sleep_until_next_tick(CHECK_INTERVAL_S, stop_event)
 
 
 if __name__ == "__main__":

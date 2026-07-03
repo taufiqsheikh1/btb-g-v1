@@ -580,3 +580,96 @@ loadPrefs();
 });
 
 fetchStats(true);
+
+// ── Control strip ──────────────────────────────────────────────────────────────
+
+let _looperRunning = false;
+let _fetchingLooper = false;
+
+async function fetchControlStatus() {
+  try {
+    const r = await fetch("/api/bot/status");
+    const d = await r.json();
+    renderControlStrip(d);
+  } catch (e) {
+    // silent
+  }
+}
+
+function renderControlStrip(d) {
+  _looperRunning = d.looper_running;
+
+  const dot    = document.getElementById("cs-dot");
+  const status = document.getElementById("cs-status");
+  const info   = document.getElementById("cs-info");
+  const btn    = document.getElementById("cs-btn");
+
+  // Dot
+  dot.classList.remove("looper-ok", "looper-off", "looper-cool");
+  if (d.cooldown_active) {
+    dot.classList.add("looper-cool");
+  } else if (d.looper_running) {
+    dot.classList.add("looper-ok");
+  } else {
+    dot.classList.add("looper-off");
+  }
+
+  // Status text
+  status.textContent = d.looper_running ? "Running" : "Stopped";
+  if (d.cooldown_active) status.textContent = "Cooldown";
+
+  // Info line
+  const parts = [];
+  if (d.btc_regime) parts.push(d.btc_regime);
+  parts.push("Tick #" + (d.today.tick_count || 0));
+  if (d.has_position && d.position) {
+    parts.push(d.position.symbol + " " + d.position.direction);
+  }
+  parts.push("PnL $" + (d.today.pnl || 0).toFixed(4));
+  info.textContent = parts.join(" · ");
+
+  // Button
+  if (d.looper_running) {
+    btn.textContent = "Stop";
+    btn.classList.add("cs-btn-stop");
+    btn.classList.remove("cs-btn-start");
+  } else {
+    btn.textContent = "Start";
+    btn.classList.add("cs-btn-start");
+    btn.classList.remove("cs-btn-stop");
+  }
+}
+
+async function toggleLooper() {
+  if (_fetchingLooper) return;
+  _fetchingLooper = true;
+
+  const btn = document.getElementById("cs-btn");
+  btn.disabled = true;
+  btn.textContent = "…";
+
+  try {
+    if (_looperRunning) {
+      const r = await fetch("/api/looper/stop", { method: "POST" });
+      const d = await r.json();
+      if (!d.ok) console.warn("Looper stop:", d.message);
+    } else {
+      const r = await fetch("/api/looper/start", { method: "POST" });
+      const d = await r.json();
+      if (!d.ok) console.warn("Looper start:", d.message);
+    }
+  } catch (e) {
+    console.warn("Looper toggle error:", e);
+  }
+
+  // Wait for state to propagate
+  await new Promise(r => setTimeout(r, 1500));
+  await fetchControlStatus();
+
+  btn.disabled = false;
+  _fetchingLooper = false;
+}
+
+// Poll control status every 10s
+fetchControlStatus();
+setInterval(fetchControlStatus, 10000);

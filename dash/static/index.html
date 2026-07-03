@@ -18,6 +18,19 @@
     </div>
   </header>
 
+  <!-- Control strip -->
+  <a class="control-strip" id="control-strip" href="/live">
+    <span class="cs-left">
+      <span class="cs-dot" id="cs-dot"></span>
+      <span class="cs-status" id="cs-status">—</span>
+      <span class="cs-sep">·</span>
+      <span class="cs-info" id="cs-info">—</span>
+    </span>
+    <span class="cs-right">
+      <button class="cs-btn" id="cs-btn" type="button" onclick="event.preventDefault();event.stopPropagation();toggleLooper()">—</button>
+    </span>
+  </a>
+
   <main>
 
     <!-- 1. Hero: Balance (+ 24h) | PnL (+ since start) -->

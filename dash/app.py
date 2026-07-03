@@ -12,13 +12,20 @@ import sys as _sys
 
 _sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
 
+import logging as _logging
+_logging.getLogger("werkzeug").setLevel(_logging.ERROR)
+
 import sqlite3
 import config
+import threading
+import json
+import time
+import csv
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from flask import Flask, jsonify, send_from_directory, request
 from core.exchange import get_wallet_balance_usdt, _session as _bybit_session
-from paths import PNL_DB
+from paths import PNL_DB, TICK_LOG, HEARTBEAT, LAST_ORDER, DECISION, COOLDOWN, CYCLE_LOG, SCREENER_OUTPUT
 from dash.db import get_conn, latest_stored_ms, fetch_range, insert_records
 
 _here   = _os.path.dirname(_os.path.abspath(__file__))
@@ -46,6 +53,199 @@ def fetch_wallet_balance():
     except Exception as e:
         print(f"[balance] Error: {e}")
     return None
+
+
+# ── Looper control ────────────────────────────────────────────────────────────
+
+_looper_thread     = None
+_looper_stop_event = None
+_looper_lock       = threading.Lock()
+
+
+def looper_is_running():
+    global _looper_thread
+    return _looper_thread is not None and _looper_thread.is_alive()
+
+
+def start_looper():
+    global _looper_thread, _looper_stop_event
+    with _looper_lock:
+        if looper_is_running():
+            return False, "looper is already running"
+        _looper_stop_event = threading.Event()
+        import looper as _looper_mod
+        _looper_thread = threading.Thread(
+            target=_looper_mod.run,
+            kwargs={"force_now": True, "stop_event": _looper_stop_event},
+            daemon=True,
+        )
+        _looper_thread.start()
+        return True, "started"
+
+
+def stop_looper():
+    global _looper_thread, _looper_stop_event
+    with _looper_lock:
+        if not looper_is_running():
+            return False, "looper is not running"
+        _looper_stop_event.set()
+        _looper_thread.join(timeout=10)
+        _looper_thread = None
+        _looper_stop_event = None
+        return True, "stopped"
+
+
+def run_pipeline_once():
+    if looper_is_running():
+        return _err("looper is running — stop it first before running once")
+    try:
+        import looper as _looper_mod
+        status = _looper_mod.run_pipeline()
+        decision = {}
+        try:
+            with open(DECISION) as f:
+                decision = json.load(f)
+        except Exception:
+            pass
+        return {
+            "ok": status in ("TRADE_PLACED", "SCREENER_EMPTY", "SELECTOR_SKIP",
+                             "ORDER_FAILED"),
+            "status": status,
+            "verdict": decision.get("verdict"),
+            "symbol": decision.get("symbol"),
+            "direction": decision.get("direction"),
+            "entry": decision.get("entry"),
+            "rom_pct": decision.get("rom_pct"),
+            "confidence": decision.get("confidence"),
+            "entry_mode": decision.get("entry_mode"),
+            "candidate_rank": decision.get("candidate_rank"),
+            "reason": decision.get("reason"),
+        }
+    except Exception as e:
+        return _err(str(e))
+
+
+# ── Bot status (reads from file logs) ─────────────────────────────────────────
+
+def _read_json(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _read_csv_last(path, n=10):
+    rows = []
+    try:
+        with open(path, newline="") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                rows.append(row)
+    except Exception:
+        pass
+    return rows[-n:]
+
+
+def _today_key():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def get_bot_status():
+    now = time.time()
+    hb_age = None
+    hb_ok  = False
+    try:
+        hb_age = now - _os.path.getmtime(HEARTBEAT)
+        hb_ok  = hb_age < 600
+    except Exception:
+        pass
+
+    regime = None
+    try:
+        with open(SCREENER_OUTPUT) as f:
+            so = json.load(f)
+            regime = so.get("btc", {}).get("regime")
+    except Exception:
+        pass
+
+    cooling = _os.path.exists(COOLDOWN)
+
+    # Load ticks once for position detection + today stats + last-tick display
+    ticks      = _read_csv_last(TICK_LOG, n=500)
+    has_pos    = False
+    pos        = None
+    for t in reversed(ticks):
+        hp = t.get("has_position", "")
+        if hp and hp != "":
+            has_pos = (hp.lower() == "true")
+            break
+
+    if has_pos:
+        last_order = _read_json(LAST_ORDER)
+        if last_order and last_order.get("order_id"):
+            pos = {
+                "symbol": last_order.get("symbol"),
+                "direction": last_order.get("side"),
+                "entry": last_order.get("price"),
+            }
+
+    # Today stats from tick_log
+    today_stats = {"tick_count": 0, "trades": 0, "tp_hit": 0, "cycle_stops": 0, "pnl": 0.0}
+    today = _today_key()
+    for t in ticks:
+        ts = t.get("timestamp", "")
+        if ts.startswith(today):
+            today_stats["tick_count"] += 1
+            action = t.get("action", "")
+            if action == "TRADE_PLACED":
+                today_stats["trades"] += 1
+
+    try:
+        cycles = _read_csv_last(CYCLE_LOG, n=200)
+        for c in cycles:
+            ts = c.get("timestamp", "") or c.get("closed_at", "") or c.get("closed_time", "")
+            if ts.startswith(today):
+                outcome = c.get("outcome", "")
+                if outcome == "TP_HIT":
+                    today_stats["tp_hit"] += 1
+                elif outcome == "CYCLE_STOP":
+                    today_stats["cycle_stops"] += 1
+                try:
+                    today_stats["pnl"] += float(c.get("pnl_usd", 0) or 0)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+    today_stats["pnl"] = round(today_stats["pnl"], 4)
+
+    last_ticks = []
+    for t in ticks[-10:]:
+        ts = t.get("timestamp", "")
+        time_str = ts[11:16] if len(ts) >= 16 else ts
+        last_ticks.append({
+            "time": time_str,
+            "action": t.get("action", ""),
+            "details": t.get("details", ""),
+        })
+
+    return {
+        "looper_running": looper_is_running(),
+        "heartbeat_ok": hb_ok,
+        "heartbeat_age_seconds": round(hb_age, 1) if hb_age else None,
+        "heartbeat_age_minutes": round(hb_age / 60, 1) if hb_age else None,
+        "btc_regime": regime,
+        "cooldown_active": cooling,
+        "has_position": pos is not None,
+        "position": pos,
+        "today": today_stats,
+        "last_ticks": last_ticks,
+    }
+
+
+def _err(msg):
+    return {"ok": False, "error": msg}
 
 
 # ── Incremental DB update ─────────────────────────────────────────────────────
@@ -246,6 +446,35 @@ def refresh():
     data       = compute_stats(wallet_balance=balance, from_ms=from_ms_param)
     data["new_trades_fetched"] = new_trades
     return jsonify(data)
+
+
+# ── Control API ────────────────────────────────────────────────────────────────
+
+@app.route("/api/bot/status")
+def bot_status():
+    return jsonify(get_bot_status())
+
+
+@app.route("/api/looper/start", methods=["POST"])
+def looper_start():
+    ok, msg = start_looper()
+    return jsonify({"ok": ok, "message": msg})
+
+
+@app.route("/api/looper/stop", methods=["POST"])
+def looper_stop():
+    ok, msg = stop_looper()
+    return jsonify({"ok": ok, "message": msg})
+
+
+@app.route("/api/pipeline/once", methods=["POST"])
+def pipeline_once():
+    return jsonify(run_pipeline_once())
+
+
+@app.route("/live")
+def live():
+    return send_from_directory(_os.path.join(_here, "static"), "live.html")
 
 
 if __name__ == "__main__":

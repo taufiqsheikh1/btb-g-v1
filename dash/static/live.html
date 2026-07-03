@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BTB-G · Live</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body class="live-page">
+
+  <header>
+    <span class="wordmark">BTB<span class="accent">·</span>G <span class="page-label">live</span></span>
+    <a class="back-link" href="/">← dashboard</a>
+  </header>
+
+  <main id="live-main">
+
+    <section class="live-status">
+      <div class="live-status-row">
+        <span class="live-dot" id="ld-dot"></span>
+        <span class="live-status-text" id="ld-status">Loading…</span>
+        <span class="live-meta" id="ld-uptime"></span>
+      </div>
+      <div class="live-quick-stats" id="ld-quick"></div>
+    </section>
+
+    <section class="live-section" id="ld-position-section" style="display:none">
+      <span class="section-label">📊 Position</span>
+      <div class="live-card" id="ld-position"></div>
+    </section>
+
+    <section class="live-section">
+      <span class="section-label">📋 Recent ticks</span>
+      <div class="live-table-wrap">
+        <table class="live-table" id="ld-ticks">
+          <thead><tr><th>Time</th><th>Position</th><th>Action</th><th>Details</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="live-section">
+      <span class="section-label">📈 Today</span>
+      <div class="live-card" id="ld-today"></div>
+    </section>
+
+    <div class="live-refresh-status" id="ld-refresh"></div>
+
+  </main>
+
+  <script>
+    const DASH = "{{ url_for('index') }}".replace("{{ url_for('index') }}", "/");
+    let lastRefresh = null;
+
+    async function fetchStatus() {
+      try {
+        const r = await fetch("/api/bot/status");
+        const d = await r.json();
+        renderStatus(d);
+      } catch (e) {
+        document.getElementById("ld-status").textContent = "Connection error";
+      }
+      lastRefresh = new Date();
+      document.getElementById("ld-refresh").textContent =
+        "Updated " + lastRefresh.toLocaleTimeString();
+    }
+
+    function renderStatus(d) {
+      // Dot + status
+      const dot = document.getElementById("ld-dot");
+      const st = document.getElementById("ld-status");
+      const ut = document.getElementById("ld-uptime");
+      dot.className = "live-dot";
+      if (d.looper_running) {
+        dot.classList.add("running");
+        st.textContent = "Looper running";
+      } else {
+        dot.classList.add("stopped");
+        st.textContent = "Looper stopped";
+      }
+      if (d.heartbeat_ok) {
+        ut.textContent = "· heartbeat " + d.heartbeat_age_seconds + "s ago";
+      } else if (d.heartbeat_age_seconds !== null) {
+        ut.textContent = "· heartbeat stale: " + d.heartbeat_age_minutes + "m ago";
+        ut.style.color = "var(--red)";
+      }
+
+      // Quick stats
+      const q = document.getElementById("ld-quick");
+      q.innerHTML = [
+        "Ticks today: <b>" + (d.today.tick_count || 0) + "</b>",
+        "Trades: <b>" + (d.today.trades || 0) + "</b>",
+        "TP hit: <b>" + (d.today.tp_hit || 0) + "</b>",
+        "Stops: <b>" + (d.today.cycle_stops || 0) + "</b>",
+        "PnL: <b>$" + (d.today.pnl || 0).toFixed(4) + "</b>",
+      ].join(" · ");
+
+      // Position
+      const ps = document.getElementById("ld-position-section");
+      const pc = document.getElementById("ld-position");
+      if (d.has_position && d.position) {
+        ps.style.display = "block";
+        const p = d.position;
+        pc.innerHTML = [
+          "<b>" + p.symbol + "</b> " + p.direction + " @ $" + (p.entry || "?") + "",
+          d.btc_regime ? "BTC: " + d.btc_regime : "",
+          d.cooldown_active ? "<span class='live-warn'>Cooldown active</span>" : "",
+        ].filter(Boolean).join(" &nbsp;·&nbsp; ");
+      } else {
+        ps.style.display = "none";
+      }
+
+      // Ticks table
+      const tb = document.getElementById("ld-ticks").querySelector("tbody");
+      tb.innerHTML = "";
+      const allTicks = d.last_ticks || [];
+      const shown = allTicks.slice(-40).reverse();
+      for (const t of shown) {
+        const tr = document.createElement("tr");
+        let actClass = "";
+        if (t.action.includes("TRADE")) actClass = "live-trade";
+        else if (t.action.includes("STOP")) actClass = "live-stop";
+        else if (t.action.includes("COOLDOWN")) actClass = "live-cool";
+        else if (t.action.includes("ERROR")) actClass = "live-error";
+        tr.className = actClass;
+        const hasPos = t.action === "PM_RAN" || t.action === "PM_SKIPPED" || t.action === "PM_EARLY";
+        tr.innerHTML = [
+          "<td>" + t.time + "</td>",
+          "<td>" + (hasPos ? "Yes" : "No") + "</td>",
+          "<td>" + t.action + "</td>",
+          "<td>" + (t.details || "") + "</td>",
+        ].join("");
+        tb.appendChild(tr);
+      }
+
+      // Today card
+      document.getElementById("ld-today").innerHTML = [
+        "Ticks: <b>" + (d.today.tick_count || 0) + "</b>",
+        "Trades placed: <b>" + (d.today.trades || 0) + "</b>",
+        "TP hit: <b>" + (d.today.tp_hit || 0) + "</b>",
+        "Cycle stops: <b style='color:" + ((d.today.cycle_stops || 0) > 0 ? "var(--red)" : "inherit") + "'>" + (d.today.cycle_stops || 0) + "</b>",
+        "PnL: <b style='color:" + ((d.today.pnl || 0) >= 0 ? "var(--green)" : "var(--red)") + "'>$" + (d.today.pnl || 0).toFixed(4) + "</b>",
+      ].join(" &nbsp;·&nbsp; ");
+    }
+
+    fetchStatus();
+    setInterval(fetchStatus, 10000);
+  </script>
+</body>
+</html>
