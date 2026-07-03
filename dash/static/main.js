@@ -303,7 +303,7 @@ function drawHistoryChart(ctx, zoomAvail) {
   const minMs = pts[0].x;
   const maxMs = pts[pts.length - 1].x;
   const last  = pts[pts.length - 1].y;
-  const color = last >= 0 ? "#e8ff47" : "#ff4757";
+  const color = last >= 0 ? "#22c55e" : "#ff4757";
 
   mainChart = new Chart(ctx, {
     type: "line",
@@ -385,9 +385,9 @@ function drawProjectionChart(ctx, zoomAvail) {
       {
         label: "Actual",
         data:  actualPts,
-        borderColor: "#e8ff47", borderWidth: 1.5,
+        borderColor: "#22c55e", borderWidth: 1.5,
         pointRadius: 0, pointHoverRadius: 4,
-        pointHoverBackgroundColor: "#e8ff47",
+        pointHoverBackgroundColor: "#22c55e",
         pointHoverBorderColor: "#09090b", pointHoverBorderWidth: 2,
         tension: 0, fill: false,
       },
@@ -395,10 +395,10 @@ function drawProjectionChart(ctx, zoomAvail) {
       {
         label: "Projected",
         data:  projPts,
-        borderColor: "rgba(232,255,71,0.3)", borderWidth: 1.5,
+        borderColor: "rgba(34,197,94,0.3)", borderWidth: 1.5,
         borderDash: [5, 4],
         pointRadius: 0, pointHoverRadius: 4,
-        pointHoverBackgroundColor: "rgba(232,255,71,0.5)",
+        pointHoverBackgroundColor: "rgba(34,197,94,0.5)",
         pointHoverBorderColor: "#09090b", pointHoverBorderWidth: 2,
         tension: 0.4, fill: false,
       },
