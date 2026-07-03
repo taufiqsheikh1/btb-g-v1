@@ -46,6 +46,7 @@ MIN_BTC_ADX             = float(getattr(config, "MIN_BTC_ADX", 18.0))
 # Regime bonus weight: added to composite score when the coin's short-term
 # trend aligns with BTC regime direction.  Two sub-components worth 0.05 each.
 REGIME_BONUS_MAX = 0.10
+BREAKOUT_BONUS_MAX = 0.10
 
 # Gate 1 (orderbook — called only for pre-filter survivors)
 MIN_ORDERBOOK_DEPTH     = 50_000       # $50K each side
@@ -320,6 +321,18 @@ def gate3_trend(adx_15, adx_1h):
 
 # ── COMPOSITE SCORE ───────────────────────────────────────────────────────────
 
+def _detect_breakout(vol_spike, ema9, ema21, above_vwap, regime):
+    if vol_spike is None or vol_spike < 2.5:
+        return None
+    if ema9 is None or ema21 is None or above_vwap is None:
+        return None
+    if regime == "BULLISH" and ema9 > ema21 and above_vwap:
+        return "LONG"
+    if regime == "BEARISH" and ema9 < ema21 and not above_vwap:
+        return "SHORT"
+    return None
+
+
 def composite_score(adx_15, vol_spike, bb_intensity, rsi, adx_5m=None,
                     regime="CHOPPY", ema9=None, ema21=None, above_vwap=None):
     """
@@ -371,6 +384,11 @@ def composite_score(adx_15, vol_spike, bb_intensity, rsi, adx_5m=None,
                 bonus += 0.05
 
         score += min(bonus, REGIME_BONUS_MAX)
+
+    # ── Breakout bonus (v4) ──────────────────────────────────────────────
+    breakout = _detect_breakout(vol_spike, ema9, ema21, above_vwap, regime)
+    if breakout:
+        score += BREAKOUT_BONUS_MAX
 
     return round(score, 4)
 
@@ -458,6 +476,10 @@ def analyze_coin(symbol, regime="CHOPPY"):
         # Raw candles — carried through so selector.py can reuse this exact
         # snapshot instead of re-fetching klines for the winning coin.
         "candles_15m":  snap["candles_15m"],
+        # Breakout detection (v4) — carried for momentum entry mode routing
+        "breakout_dir": _detect_breakout(snap["vol_spike"], snap.get("ema9_15m"),
+                                          snap.get("ema21_15m"), snap.get("above_vwap"),
+                                          regime),
     }, "passed"
 
 

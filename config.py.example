@@ -105,5 +105,13 @@ COOLDOWN_CYCLES = 2      # Skip this many 5-minute cycles after a CYCLE_STOP
                          # emergency exit before the bot can enter another trade.
                          # Prevents re-entering a hostile market immediately.
 
+# ── v4: Entry modes ────────────────────────────────────────────────────────────
+# Up to three entry modes are tried in priority order (A → B → C) each tick.
+# Toggle any to False to disable — the bot adapts to what's enabled.
+MOMENTUM_ENTRY_ENABLED  = True    # Mode A: enter at current close during breakouts
+PULLBACK_ENTRY_ENABLED  = True    # Mode B: VWAP/EMA21 limit orders (buys dips, sells rips)
+RANGE_REVERSAL_ENABLED  = True    # Mode C: BB mean-reversion in CHOPPY regime
+PULLBACK_MAX_WAIT_TICKS = 2       # Cancel unfilled pullback after N ticks (×5 min)
+
 # ── Testnet ───────────────────────────────────────────────────────────────────
 TESTNET         = True   # True = paper trading on Bybit Testnet. False = live.

@@ -37,10 +37,12 @@ Run standalone:
 
 import json
 import math
+import time
+import os
 from datetime import datetime, timezone
 import config
 from core import exchange
-from paths import SCREENER_OUTPUT, DECISION
+from paths import SCREENER_OUTPUT, DECISION, PULLBACK_TRACKER
 
 # ── CONSTANTS ──────────────────────────────────────────────────────────────────
 
@@ -129,6 +131,28 @@ TP_STALE_EXTRA_PULLBACK     = 0.50  # 50% more pullback beyond the normal pullba
 # Directional confidence: ADX points when EMA9/21 stack fights the trade direction
 CONF_ADX_STRONG_AGAINST     = 5    # ADX > 25 but EMA stack opposes direction
 CONF_ADX_WEAK_AGAINST       = 3    # ADX 18-25 but EMA stack opposes direction
+
+# ── v4: Multi-mode entry ──────────────────────────────────────────────────────
+# Entry mode toggles (config.py — what the bot should try)
+MOMENTUM_ENTRY_ENABLED  = bool(getattr(config, "MOMENTUM_ENTRY_ENABLED",  True))
+PULLBACK_ENTRY_ENABLED  = bool(getattr(config, "PULLBACK_ENTRY_ENABLED",  True))
+RANGE_REVERSAL_ENABLED  = bool(getattr(config, "RANGE_REVERSAL_ENABLED",  True))
+PULLBACK_MAX_WAIT_TICKS = int(getattr(config, "PULLBACK_MAX_WAIT_TICKS", 2))
+
+# Thresholds are hardcoded — the screener already scores coin quality.
+# The bot derives when to enter from data it already computes.
+__MOMENTUM_VOL_SPIKE_MIN       = 2.0
+__MOMENTUM_ADX_MIN             = 25
+__MOMENTUM_RSI_MIN_LONG        = 55
+__MOMENTUM_RSI_MAX_LONG        = 72
+__MOMENTUM_RSI_MAX_SHORT       = 45
+__MOMENTUM_RSI_MIN_SHORT       = 28
+__MOMENTUM_VWAP_ATR_MIN        = 0.1
+__MOMENTUM_CANDLE_BODY_ATR_MIN = 0.3
+__MOMENTUM_TP_ATR              = 0.8
+__RANGE_REVERSAL_RSI_OVERSOLD   = 38
+__RANGE_REVERSAL_RSI_OVERBOUGHT = 62
+__RANGE_REVERSAL_BB_TOLERANCE   = 0.15
 
 
 # ── DIRECTION ──────────────────────────────────────────────────────────────────
@@ -391,6 +415,107 @@ def compute_pullback_entry(direction, snap, atr):
         if target <= close:
             return close, "current close (pullback target below entry)"
         return round(target, 8), f"pullback ${target:.6f} (VWAP/EMA rip)"
+
+
+# ── MOMENTUM ENTRY (v4) ────────────────────────────────────────────────────────
+
+def compute_momentum_entry(direction, snap, atr):
+    close  = snap.get("close")
+    vwap   = snap.get("vwap_15m")
+    rsi    = snap.get("rsi_15m")
+    vol    = snap.get("vol_spike")
+    adx    = snap.get("adx_15m")
+    open_  = snap.get("open_15m")
+
+    if not all([close, vwap, rsi is not None, vol is not None, adx is not None, open_ is not None]):
+        return None, "missing indicator data for momentum check"
+
+    if vol < __MOMENTUM_VOL_SPIKE_MIN:
+        return None, f"vol spike {vol}x < {__MOMENTUM_VOL_SPIKE_MIN}x"
+    if adx < __MOMENTUM_ADX_MIN:
+        return None, f"ADX {adx} < {__MOMENTUM_ADX_MIN}"
+
+    body = abs(close - open_)
+    if body < atr * __MOMENTUM_CANDLE_BODY_ATR_MIN:
+        return None, f"candle body {round(body/atr,2)}x ATR < {__MOMENTUM_CANDLE_BODY_ATR_MIN}x"
+
+    if direction == "LONG":
+        if close < open_:
+            return None, "candle body not bullish"
+        if rsi > __MOMENTUM_RSI_MAX_LONG:
+            return None, f"RSI {rsi} > {__MOMENTUM_RSI_MAX_LONG} (overbought)"
+        if rsi < __MOMENTUM_RSI_MIN_LONG:
+            return None, f"RSI {rsi} < {__MOMENTUM_RSI_MIN_LONG} (weak momentum)"
+        vwap_dist = (close - vwap) / atr
+        if vwap_dist < __MOMENTUM_VWAP_ATR_MIN:
+            return None, f"price only {round(vwap_dist,2)}x ATR above VWAP (need {__MOMENTUM_VWAP_ATR_MIN}x)"
+        return close, f"momentum @ ${close:.6f} ({round(vwap_dist,2)}x ATR above VWAP, vol {vol}x)"
+    else:
+        if close > open_:
+            return None, "candle body not bearish"
+        if rsi < __MOMENTUM_RSI_MIN_SHORT:
+            return None, f"RSI {rsi} < {__MOMENTUM_RSI_MIN_SHORT} (oversold)"
+        if rsi > __MOMENTUM_RSI_MAX_SHORT:
+            return None, f"RSI {rsi} > {__MOMENTUM_RSI_MAX_SHORT} (weak momentum)"
+        vwap_dist = (vwap - close) / atr
+        if vwap_dist < __MOMENTUM_VWAP_ATR_MIN:
+            return None, f"price only {round(vwap_dist,2)}x ATR below VWAP (need {__MOMENTUM_VWAP_ATR_MIN}x)"
+        return close, f"momentum @ ${close:.6f} ({round(vwap_dist,2)}x ATR below VWAP, vol {vol}x)"
+
+
+# ── RANGE REVERSAL ENTRY (v4) ──────────────────────────────────────────────────
+
+def compute_range_reversal_entry(direction, snap, atr):
+    close    = snap.get("close")
+    bb_lower = snap.get("bb_lower")
+    bb_upper = snap.get("bb_upper")
+    vwap     = snap.get("vwap_15m")
+    rsi      = snap.get("rsi_15m")
+
+    if not all([close, bb_lower, bb_upper, vwap, rsi is not None]):
+        return None, "missing indicator data for reversal check"
+
+    tolerance = atr * _RANGE_REVERSAL_BB_TOLERANCE
+
+    if direction == "LONG":
+        if close > bb_lower + tolerance:
+            return None, f"price not near BB lower (dist {round((close - bb_lower) / atr, 2)}x ATR)"
+        if rsi > _RANGE_REVERSAL_RSI_OVERSOLD:
+            return None, f"RSI {rsi} > {_RANGE_REVERSAL_RSI_OVERSOLD} (not oversold)"
+        if close >= vwap:
+            return None, "price already above VWAP (missed the reversal)"
+        return close, f"reversal LONG @ ${close:.6f} (near BB lower, RSI {rsi})"
+    else:
+        if close < bb_upper - tolerance:
+            return None, f"price not near BB upper (dist {round((bb_upper - close) / atr, 2)}x ATR)"
+        if rsi < _RANGE_REVERSAL_RSI_OVERBOUGHT:
+            return None, f"RSI {rsi} < {_RANGE_REVERSAL_RSI_OVERBOUGHT} (not overbought)"
+        if close <= vwap:
+            return None, "price already below VWAP (missed the reversal)"
+        return close, f"reversal SHORT @ ${close:.6f} (near BB upper, RSI {rsi})"
+
+
+# ── PULLBACK TIMEOUT TRACKING (v4) ─────────────────────────────────────────────
+
+def _load_pullback_tracker():
+    try:
+        with open(PULLBACK_TRACKER) as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {"symbol": None, "started_at": 0, "screener_adx": None}
+
+
+def _save_pullback_tracker(symbol, adx):
+    state = {"symbol": symbol, "started_at": time.time(), "screener_adx": adx}
+    with open(PULLBACK_TRACKER, "w") as f:
+        json.dump(state, f)
+
+
+def _clear_pullback_tracker():
+    try:
+        os.remove(PULLBACK_TRACKER)
+    except FileNotFoundError:
+        pass
 
 
 # ── CONFIDENCE ─────────────────────────────────────────────────────────────────
@@ -670,13 +795,64 @@ def run():
     close = snap["close"]
     atr   = snap.get("atr_15m") or (close * 0.005)
 
-    # ── Entry price: pullback target or current close ────────────────────────────
-    if PULLBACK_ENTRY_ENABLED:
-        entry, entry_src = compute_pullback_entry(direction, snap, atr)
-        print(f"\n📥  Pullback entry check: {entry_src}")
-    else:
-        entry     = close
-        entry_src = "current close"
+    # ── Entry mode routing (v4) ──────────────────────────────────────────────────
+    pb_tracker  = _load_pullback_tracker()
+
+    # Clear tracker if screener picked a different coin this cycle
+    if pb_tracker.get("symbol") and pb_tracker["symbol"] != symbol:
+        _clear_pullback_tracker()
+        pb_tracker = {"symbol": None, "started_at": 0, "screener_adx": None}
+
+    pullback_skip = False
+    if pb_tracker.get("symbol") == symbol:
+        since = time.time() - pb_tracker["started_at"]
+        if since < PULLBACK_MAX_WAIT_TICKS * 300:
+            pullback_skip = True
+        else:
+            _clear_pullback_tracker()
+
+    entry_mode = None
+    entry      = None
+    entry_src  = None
+
+    # A: Momentum entry (fastest fills, preferred)
+    if MOMENTUM_ENTRY_ENABLED:
+        e, s = compute_momentum_entry(direction, snap, atr)
+        if e is not None:
+            entry      = e
+            entry_src  = s
+            entry_mode = "momentum"
+            _clear_pullback_tracker()
+
+    # B: Pullback entry (VWAP/EMA21 dip)
+    if entry_mode is None and PULLBACK_ENTRY_ENABLED:
+        if pullback_skip:
+            entry      = close
+            entry_src  = "current close (pullback waiting — skip this tick)"
+            entry_mode = "pullback_skip"
+        else:
+            e, s = compute_pullback_entry(direction, snap, atr)
+            entry      = e
+            entry_src  = s
+            entry_mode = "pullback"
+            if entry != close:
+                _save_pullback_tracker(symbol, snap.get("adx_15m"))
+            else:
+                _clear_pullback_tracker()
+
+    # C: Range reversal (CHOPPY only — BB mean-reversion)
+    if entry_mode is None and RANGE_REVERSAL_ENABLED and regime == "CHOPPY":
+        e, s = compute_range_reversal_entry(direction, snap, atr)
+        if e is not None:
+            entry      = e
+            entry_src  = s
+            entry_mode = "reversal"
+
+    if entry_mode is None:
+        _write_skip(symbol, direction, close, None, None, None, "no entry mode qualified")
+        return None
+
+    print(f"\n📥  Entry mode: {entry_mode.upper()} — {entry_src}")
 
     # ── Entry-quality gates ────────────────────────────────────────────────────────
     gates = [
@@ -694,7 +870,19 @@ def run():
             return None
 
     # ── Raw TP ─────────────────────────────────────────────────────────────────────
-    raw_tp, tp_src = select_raw_tp(entry, direction, snap)
+    if entry_mode == "momentum":
+        momentum_dist = atr * __MOMENTUM_TP_ATR
+        if direction == "LONG":
+            raw_tp = round(entry + momentum_dist, 8)
+        else:
+            raw_tp = round(entry - momentum_dist, 8)
+        tp_src = f"momentum TP ({__MOMENTUM_TP_ATR}x ATR)"
+    elif entry_mode == "reversal":
+        vwap_val = snap.get("vwap_15m", close)
+        raw_tp   = round(vwap_val, 8)
+        tp_src   = f"VWAP {round(vwap_val, 6)} (range reversal mean-reversion)"
+    else:
+        raw_tp, tp_src = select_raw_tp(entry, direction, snap)
 
     # Direction guard
     if not ((direction == "LONG" and raw_tp > entry) or
@@ -820,6 +1008,8 @@ def run():
         "duration_tier":      chosen_tier["name"] if chosen_tier else "fallback",
         "tier_est_minutes":   chosen_tier["est_minutes"] if chosen_tier else None,
         "rom_per_min":        chosen_tier.get("rom_per_min") if chosen_tier else None,
+        # Entry mode (v4) — momentum / pullback / reversal / pullback_skip
+        "entry_mode":         entry_mode,
         # Carried forward so order.py / pm.py don't re-fetch what we already have
         "instrument_info":    instrument_info,
         "atr_15m":            atr,
@@ -837,6 +1027,7 @@ def run():
     print(f"  Symbol     : {symbol}")
     print(f"  Direction  : {direction}  ({dir_src})")
     print(f"  Entry      : {entry}  ({entry_src})")
+    print(f"  Mode       : {entry_mode.upper()}")
     print(f"  Raw TP     : {raw_tp}  ({tp_src})")
     print(f"  Safe TP    : {safe_tp}  ({TP_PULLBACK_PCT}% pullback applied)")
     print(f"  Tier       : {chosen_tier['name'].upper() if chosen_tier else 'FALLBACK'}  "

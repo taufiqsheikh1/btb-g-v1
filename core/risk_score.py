@@ -173,7 +173,7 @@ def _structure_break(candles, pos, ind):
             return False, "no swing lows below mark"
         nearest = max(relevant)
         below = sum(1 for c in closes if c < nearest)
-        if below >= 2:
+        if below >= 3:
             return True, f"close {below}/4 below swing low {round(nearest,6)}"
         return False, f"close {below}/4 below swing low {round(nearest,6)}"
     else:
@@ -183,7 +183,7 @@ def _structure_break(candles, pos, ind):
             return False, "no swing highs above mark"
         nearest = min(relevant)
         above = sum(1 for c in closes if c > nearest)
-        if above >= 2:
+        if above >= 3:
             return True, f"close {above}/4 above swing high {round(nearest,6)}"
         return False, f"close {above}/4 above swing high {round(nearest,6)}"
 

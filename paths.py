@@ -26,5 +26,8 @@ PNL_DB           = os.path.join(LOGS, "pnl.db")
 # ── Cooldown state ────────────────────────────────────────────────────────────
 COOLDOWN         = os.path.join(LOGS, "cooldown.json")    # pm → looper
 
+# ── Pullback tracking (v4) ────────────────────────────────────────────────────
+PULLBACK_TRACKER = os.path.join(LOGS, "pullback_tracker.json")  # selector → selector
+
 # ── Legacy alias (keeps dashboard and pnl.py working without changes) ─────────
 GEMINI_DECISION  = DECISION
