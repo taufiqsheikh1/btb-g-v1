@@ -472,7 +472,7 @@ Top 5 scores saved to `screener_output.json`.
 
 ## Trade selection (selector.py)
 
-**Coin:** Top composite score from screener — no re-ranking. Blacklisted pairs are filtered again here as a defensive check in case `screener_output.json` is stale.
+**Coin (v5):** Top composite score from screener — tries candidates in ranked order. If the #1 coin fails any entry-quality gate or can't qualify for an entry mode, the selector falls back to #2, #3, and so on through all screener candidates. The first coin to pass all checks is selected. This costs zero extra API calls since the screener already computed full indicator snapshots for every candidate. If all candidates fail, the tick is skipped with a detailed `prior_skips` log showing which gates killed each coin. Blacklisted pairs are filtered again here as a defensive check in case `screener_output.json` is stale.
 
 **No redundant data fetching:** the screener already computes a full indicator snapshot (candles, ATR, RSI, VWAP, swing levels, etc.) for its top 5 candidates and writes it into `screener_output.json`. The selector reuses that exact snapshot for the winning coin instead of calling the exchange again for the same klines — the data is seconds old, so re-fetching would just be a duplicate API call for an unchanged answer.
 
@@ -527,10 +527,14 @@ These are small-range, high-probability reversions that fill idle ticks and cont
 #### Mode routing summary
 
 ```
-tick → momentum? → Mode A  (fastest fills, best quality)
-     → pullback?  → Mode B  (dip buy, timeout-guarded)
-     → reversal?  → Mode C  (CHOPPY only, mean-reversion)
-     → none       → skip tick
+tick → for each screener-ranked candidate:
+         momentum? → Mode A  (fastest fills, best quality)
+         pullback?  → Mode B  (dip buy, timeout-guarded)
+         reversal?  → Mode C  (CHOPPY only, mean-reversion)
+         gates?     → 5 hard quality checks (candle body, RSI, volume, VWAP, structure)
+         pass all?  → SELECT CANDIDATE
+         fail?      → try next candidate
+      → no candidate passes → skip tick
 ```
 
 The chosen mode is recorded in `decision.json` (`entry_mode` field).
@@ -656,7 +660,7 @@ Fires when ≥ 60 minutes since last run AND position notional ≥ 2 units. Canc
 | File | Written by | Read by | Contents |
 |---|---|---|---|
 | `screener_output.json` | screener | selector | Top 5 coins with full indicator snapshot, including raw candles, breakout detection, and breakout_dir — reused by the selector instead of being re-fetched |
-| `decision.json` | selector | order, pm | Trade decision: symbol, direction, entry, safe TP, raw TP, RoM, confidence, verdict, duration tier, ROM-per-minute, entry_mode, instrument info (reused by order.py) |
+| `decision.json` | selector | order, pm | Trade decision: symbol, direction, entry, safe TP, raw TP, RoM, confidence, verdict, duration tier, ROM-per-minute, entry_mode, candidate_rank, prior_skips (v5: which candidates were tried and why they failed), instrument info (reused by order.py) |
 | `last_order.json` | order | pm | Order receipt + `cycle_start_balance` |
 | `pullback_tracker.json` | selector | selector | Pullback timeout state: symbol, timestamp, screener ADX snapshot. Auto-cleared on coin change or entry. |
 | `gate_skip_log.csv` | screener | — | Every coin rejected at each gate |

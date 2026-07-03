@@ -766,108 +766,164 @@ def run():
         _write_skip(None, None, None, None, None, None, reason)
         return None
 
-    best   = coins[0]
-    symbol = best["symbol"]
-    print(f"✅  Coin: {symbol}  (score {best['score']})")
-    print(f"    ADX15={best.get('adx_15m')}  RSI={best.get('rsi_15m')}  "
-          f"Vol={best.get('vol_spike')}  BBsqz={best.get('bb_squeeze_intensity')}")
+    # ── Multi-candidate fallback (v5) ─────────────────────────────────────────────
+    # Try candidates in screener-ranked order.  The screener already computed full
+    # indicator snapshots for each — falling back costs zero extra API calls.
+    prior_skips = []
+    pb_tracker  = _load_pullback_tracker()
 
-    # ── Direction ──────────────────────────────────────────────────────────────────
-    direction, dir_src = resolve_direction(regime, symbol)
-    if direction is None:
-        print(f"⛔  {dir_src}")
-        _write_skip(symbol, None, best.get("close"), None, None, None, dir_src)
+    entry_mode  = None
+    entry       = None
+    entry_src   = None
+    direction   = None
+    dir_src     = None
+
+    for rank, snap in enumerate(coins, 1):
+        symbol = snap["symbol"]
+        close  = snap.get("close")
+        atr    = snap.get("atr_15m") or (close * 0.005)
+
+        print(f"\n{'─'*50}")
+        print(f"  #{rank}  {symbol}  (score {snap['score']})")
+        print(f"      ADX15={snap.get('adx_15m')}  RSI={snap.get('rsi_15m')}  "
+              f"Vol={snap.get('vol_spike')}  BBsqz={snap.get('bb_squeeze_intensity')}")
+
+        # ── Direction ──────────────────────────────────────────────────────────
+        cand_dir, cand_dir_src = resolve_direction(regime, symbol)
+        if cand_dir is None:
+            print(f"  ⛔  {cand_dir_src}")
+            prior_skips.append({"symbol": symbol, "rank": rank, "score": snap["score"],
+                                "reason": cand_dir_src, "stage": "direction"})
+            continue
+        print(f"  Direction: {cand_dir}  ({cand_dir_src})")
+
+        # ── Pullback tracker — reset when switching coins ───────────────────────
+        if pb_tracker.get("symbol") and pb_tracker["symbol"] != symbol:
+            _clear_pullback_tracker()
+            pb_tracker = {"symbol": None, "started_at": 0, "screener_adx": None}
+
+        pullback_skip = False
+        if pb_tracker.get("symbol") == symbol:
+            since = time.time() - pb_tracker["started_at"]
+            if since < PULLBACK_MAX_WAIT_TICKS * 300:
+                pullback_skip = True
+            else:
+                _clear_pullback_tracker()
+                pb_tracker = {"symbol": None, "started_at": 0, "screener_adx": None}
+
+        # ── Entry mode routing ──────────────────────────────────────────────────
+        cand_mode      = None
+        cand_entry     = None
+        cand_entry_src = None
+
+        # A: Momentum
+        if MOMENTUM_ENTRY_ENABLED:
+            e, s = compute_momentum_entry(cand_dir, snap, atr)
+            if e is not None:
+                cand_mode      = "momentum"
+                cand_entry     = e
+                cand_entry_src = s
+                _clear_pullback_tracker()
+                pb_tracker = {"symbol": None, "started_at": 0, "screener_adx": None}
+
+        # B: Pullback
+        if cand_mode is None and PULLBACK_ENTRY_ENABLED:
+            if pullback_skip:
+                cand_mode      = "pullback_skip"
+                cand_entry     = close
+                cand_entry_src = "current close (pullback waiting — skip this tick)"
+                _clear_pullback_tracker()
+                pb_tracker = {"symbol": None, "started_at": 0, "screener_adx": None}
+            else:
+                e, s = compute_pullback_entry(cand_dir, snap, atr)
+                cand_mode      = "pullback"
+                cand_entry     = e
+                cand_entry_src = s
+                if e != close:
+                    _save_pullback_tracker(symbol, snap.get("adx_15m"))
+                    pb_tracker = {"symbol": symbol, "started_at": time.time(),
+                                  "screener_adx": snap.get("adx_15m")}
+                else:
+                    _clear_pullback_tracker()
+                    pb_tracker = {"symbol": None, "started_at": 0, "screener_adx": None}
+
+        # C: Range reversal
+        if cand_mode is None and RANGE_REVERSAL_ENABLED and regime == "CHOPPY":
+            e, s = compute_range_reversal_entry(cand_dir, snap, atr)
+            if e is not None:
+                cand_mode      = "reversal"
+                cand_entry     = e
+                cand_entry_src = s
+
+        if cand_mode is None:
+            print(f"  ⛔  No entry mode qualified")
+            prior_skips.append({"symbol": symbol, "rank": rank, "score": snap["score"],
+                                "reason": "no entry mode qualified", "stage": "entry_mode"})
+            continue
+
+        print(f"  📥  Mode: {cand_mode.upper()} — {cand_entry_src}")
+
+        # ── Entry-quality gates ─────────────────────────────────────────────────
+        gates = [
+            ("candle body",          check_candle_body(cand_dir, snap, atr)),
+            ("RSI extreme",          check_rsi_extreme(cand_dir, snap)),
+            ("volume spike",         check_volume_spike(snap)),
+            ("VWAP proximity",       check_vwap_proximity(cand_dir, cand_entry, snap, atr)),
+            ("structural proximity", check_structural_proximity(cand_dir, cand_entry, snap, atr)),
+        ]
+        print(f"  🚦  Gates:")
+        gate_failed = False
+        for gate_name, (ok, reason) in gates:
+            print(f"      {'✅' if ok else '⛔'}  {gate_name}: {reason}")
+            if not ok:
+                prior_skips.append({"symbol": symbol, "rank": rank, "score": snap["score"],
+                                    "reason": f"{gate_name}: {reason}", "stage": "gate"})
+                gate_failed = True
+                break
+
+        if not gate_failed:
+            # Winner — carry candidate state forward
+            entry_mode   = cand_mode
+            entry        = cand_entry
+            entry_src    = cand_entry_src
+            direction    = cand_dir
+            dir_src      = cand_dir_src
+            best         = snap
+            winner_rank  = rank
+            print(f"\n  ✅  SELECTED — candidate #{rank}: {symbol}  "
+                  f"(mode: {entry_mode.upper()})")
+            break
+        else:
+            # Gate failed — reset pullback tracker for next candidate
+            _clear_pullback_tracker()
+            pb_tracker = {"symbol": None, "started_at": 0, "screener_adx": None}
+
+    # ── All candidates exhausted without a winner ───────────────────────────────
+    if entry_mode is None:
+        reason = (f"All {len(coins)} candidates failed modes/gates (fallback exhausted). "
+                  f"Prior skips: {'; '.join(s['reason'][:60] for s in prior_skips)}")
+        print(f"\n⛔  {reason}")
+        _write_skip(None, None, None, None, None, None, reason,
+                    candidate_rank=None, prior_skips=prior_skips)
         return None
 
+    # ── Winning candidate — restore context for remainder of pipeline ───────────
+    symbol = best["symbol"]
+    close  = best["close"]
+    atr    = best.get("atr_15m") or (close * 0.005)
+    snap   = best
     counter_regime = (
         (regime == "BEARISH" and direction == "LONG") or
         (regime == "BULLISH" and direction == "SHORT")
     )
-    print(f"✅  Direction: {direction}  ({dir_src})")
+    print(f"  ✅  Direction: {direction}  ({dir_src})")
     if counter_regime:
         print(f"    ⚠️  Counter-regime trade -- confidence threshold raised to {MIN_CONF_COUNTER}.")
 
-    # ── Snapshot — reuse screener data, no re-fetch ─────────────────────────────────
-    # `best` already carries the full indicator snapshot computed by the
-    # screener for this exact coin, seconds ago. Re-fetching here would be a
-    # duplicate set of kline/orderbook calls for no benefit.
-    snap  = best
-    close = snap["close"]
-    atr   = snap.get("atr_15m") or (close * 0.005)
-
-    # ── Entry mode routing (v4) ──────────────────────────────────────────────────
-    pb_tracker  = _load_pullback_tracker()
-
-    # Clear tracker if screener picked a different coin this cycle
-    if pb_tracker.get("symbol") and pb_tracker["symbol"] != symbol:
-        _clear_pullback_tracker()
-        pb_tracker = {"symbol": None, "started_at": 0, "screener_adx": None}
-
-    pullback_skip = False
-    if pb_tracker.get("symbol") == symbol:
-        since = time.time() - pb_tracker["started_at"]
-        if since < PULLBACK_MAX_WAIT_TICKS * 300:
-            pullback_skip = True
-        else:
-            _clear_pullback_tracker()
-
-    entry_mode = None
-    entry      = None
-    entry_src  = None
-
-    # A: Momentum entry (fastest fills, preferred)
-    if MOMENTUM_ENTRY_ENABLED:
-        e, s = compute_momentum_entry(direction, snap, atr)
-        if e is not None:
-            entry      = e
-            entry_src  = s
-            entry_mode = "momentum"
-            _clear_pullback_tracker()
-
-    # B: Pullback entry (VWAP/EMA21 dip)
-    if entry_mode is None and PULLBACK_ENTRY_ENABLED:
-        if pullback_skip:
-            entry      = close
-            entry_src  = "current close (pullback waiting — skip this tick)"
-            entry_mode = "pullback_skip"
-        else:
-            e, s = compute_pullback_entry(direction, snap, atr)
-            entry      = e
-            entry_src  = s
-            entry_mode = "pullback"
-            if entry != close:
-                _save_pullback_tracker(symbol, snap.get("adx_15m"))
-            else:
-                _clear_pullback_tracker()
-
-    # C: Range reversal (CHOPPY only — BB mean-reversion)
-    if entry_mode is None and RANGE_REVERSAL_ENABLED and regime == "CHOPPY":
-        e, s = compute_range_reversal_entry(direction, snap, atr)
-        if e is not None:
-            entry      = e
-            entry_src  = s
-            entry_mode = "reversal"
-
-    if entry_mode is None:
-        _write_skip(symbol, direction, close, None, None, None, "no entry mode qualified")
-        return None
-
-    print(f"\n📥  Entry mode: {entry_mode.upper()} — {entry_src}")
-
-    # ── Entry-quality gates ────────────────────────────────────────────────────────
-    gates = [
-        ("candle body",          check_candle_body(direction, snap, atr)),
-        ("RSI extreme",          check_rsi_extreme(direction, snap)),
-        ("volume spike",         check_volume_spike(snap)),
-        ("VWAP proximity",       check_vwap_proximity(direction, entry, snap, atr)),
-        ("structural proximity", check_structural_proximity(direction, entry, snap, atr)),
-    ]
-    print(f"\n🚦  Entry-quality gates:")
-    for name, (ok, reason) in gates:
-        print(f"    {'✅' if ok else '⛔'}  {name}: {reason}")
-        if not ok:
-            _write_skip(symbol, direction, entry, None, None, None, f"{name} gate failed -- {reason}")
-            return None
+    # Winning coin data already validated — no need to print header again
+    print(f"\n🚦  Entry-quality gates (all passed — candidate #{winner_rank}):")
+    for gate_name in ["candle body", "RSI extreme", "volume spike", "VWAP proximity", "structural proximity"]:
+        print(f"    ✅  {gate_name}")
 
     # ── Raw TP ─────────────────────────────────────────────────────────────────────
     if entry_mode == "momentum":
@@ -1004,6 +1060,8 @@ def run():
         "screener_score":     best["score"],
         "selection_method":   "algo",
         "verdict":            "TRADE",
+        "candidate_rank":     winner_rank,
+        "prior_skips":        prior_skips,
         # Duration tier
         "duration_tier":      chosen_tier["name"] if chosen_tier else "fallback",
         "tier_est_minutes":   chosen_tier["est_minutes"] if chosen_tier else None,
@@ -1045,7 +1103,8 @@ def run():
     return decision
 
 
-def _write_skip(symbol, direction, entry, tp, leverage, rom_pct, reason):
+def _write_skip(symbol, direction, entry, tp, leverage, rom_pct, reason,
+                candidate_rank=None, prior_skips=None):
     """Write a SKIP decision so order.py knows not to trade."""
     decision = {
         "timestamp":        datetime.now(timezone.utc).isoformat(),
@@ -1058,6 +1117,8 @@ def _write_skip(symbol, direction, entry, tp, leverage, rom_pct, reason):
         "leverage":         leverage,
         "rom_pct":          rom_pct,
         "selection_method": "algo",
+        "candidate_rank":   candidate_rank,
+        "prior_skips":      prior_skips or [],
     }
     with open(DECISION, "w") as f:
         json.dump(decision, f, indent=2)
