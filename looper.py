@@ -14,6 +14,7 @@ Stop:
     Ctrl+C
 """
 
+import sys
 import time
 import traceback
 import os
@@ -120,7 +121,7 @@ def run_pipeline():
 
 # ── Main loop ─────────────────────────────────────────────────────────────────
 
-def run():
+def run(force_now=False):
     print(f"\n{'═'*52}")
     print(f"  🤖  BTB-G Algo Looper started")
     print(f"  {now_str()}")
@@ -133,10 +134,13 @@ def run():
     last_pm_run = 0.0
     last_reversal_risk = 0.0
 
-    _start_delta = CHECK_INTERVAL_S - (time.time() % CHECK_INTERVAL_S)
-    if _start_delta >= 5:
-        print(f"  ⏳  Waiting {int(_start_delta)}s for next wall-clock tick …")
-        time.sleep(_start_delta)
+    if force_now:
+        print(f"  ⚡  --now: running first tick immediately (dev mode)")
+    else:
+        _start_delta = CHECK_INTERVAL_S - (time.time() % CHECK_INTERVAL_S)
+        if _start_delta >= 5:
+            print(f"  ⏳  Waiting {int(_start_delta)}s for next wall-clock tick …")
+            time.sleep(_start_delta)
 
     while True:
         tick_start = time.time()
@@ -199,7 +203,8 @@ def run():
 
 
 if __name__ == "__main__":
+    force_now = "--now" in sys.argv or "-n" in sys.argv
     try:
-        run()
+        run(force_now=force_now)
     except KeyboardInterrupt:
         print(f"\n\n  🛑  Looper stopped by user.  {now_str()}\n")

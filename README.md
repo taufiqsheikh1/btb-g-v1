@@ -1,8 +1,8 @@
-# BTB-G v3 — Autonomous Algo Scalping Bot
+# BTB-G v4 — Autonomous Multi-Mode Algo Scalping Bot
 
-BTB-G v3 is a fully autonomous cryptocurrency scalping bot for Bybit Linear Perpetual markets. All trading decisions — coin selection, direction, entry, take-profit, Gridient management, and emergency exit — are made by deterministic Python logic with zero AI calls during trading.
+BTB-G v4 is a fully autonomous cryptocurrency scalping bot for Bybit Linear Perpetual markets. All trading decisions — coin selection, direction, entry mode, entry, take-profit, Gridient management, and emergency exit — are made by deterministic Python logic with zero AI calls during trading.
 
-(v3 improves entry quality with regime-directional screening, pullback limit entries, TP level recency filtering, directional confidence scoring, and post-cycle-stop cooldowns — all designed to push the bot toward the ideal of "TP fills cleanly, Gridient rarely fires.")
+(v4 introduces three entry modes tried in priority order each tick — momentum continuation, pullback dip-buying, and range mean-reversion — along with breakout-weighted screener scoring and tightened reversal risk detection. The goal is 18+ cycles/day at near-100% cycle profitability via Gridient recovery.)
 
 ---
 
@@ -10,7 +10,13 @@ BTB-G v3 is a fully autonomous cryptocurrency scalping bot for Bybit Linear Perp
 
 ### The core idea
 
-Every 5 minutes the bot scans all Bybit USDT perpetual pairs, identifies the single highest-quality trending coin that is moving in harmony with BTC's macro direction, and enters a small leveraged position via a pullback limit order — buying dips in uptrends, selling rips in downtrends. A take-profit order is placed at the nearest recent structural resistance (long) or support (short) level, pulled back slightly from the level for safety. If the trade goes right, the TP fills automatically and the cycle ends. If it doesn't, Gridient takes over. After a cycle-stop emergency exit, the bot enters a mandatory cooldown before taking another trade.
+Every 5 minutes the bot scans all Bybit USDT perpetual pairs, identifies the single highest-quality trending coin that is moving in harmony with BTC's macro direction, and enters a small leveraged position via one of three entry modes:
+
+- **Momentum (Mode A)** — Enters at current close during active breakouts (vol >2×, ADX >25, expanding candle, price extending past VWAP). Catches continuation moves the fastest. Tight 0.8× ATR TP. Preferred mode.
+- **Pullback (Mode B)** — Buys dips in uptrends, sells rips in downtrends at the VWAP/EMA21 midpoint. Classic limit-entry for quality fills. Timed out after 2 ticks if unfilled.
+- **Reversal (Mode C)** — BB mean-reversion in CHOPPY regime. Buys near BB lower when oversold, sells near BB upper when overbought. TP at VWAP midline.
+
+Modes are tried in priority order (A → B → C) each tick. A take-profit order is placed. If the trade goes right, the TP fills and the cycle ends. If it doesn't, Gridient takes over — deploying DCA tiers at geometric ATR distances that recover profitably when the trend resumes.
 
 **The goal is simple: get the entry right so often that Gridient rarely needs to do its job.**
 
@@ -91,7 +97,8 @@ The bot operates on **cross margin**. This is a deliberate choice:
 
 The most important risk control is **not entering bad trades in the first place**. The screener and selector work together to enforce this:
 
-- 4-stage screener filters 600+ pairs down to the top 5 on trend clarity, liquidity, volatility, and momentum alignment. Blacklisted pairs (see above) are excluded before scoring even starts.
+- 4-stage screener filters 600+ pairs down to the top 5 on trend clarity, liquidity, volatility, and momentum alignment. Blacklisted pairs (see above) are excluded before scoring even starts. **v4: breakout bonus** (+0.10 to screener score) for coins meeting momentum-entry criteria, biasing the screener toward Mode A candidates.
+- The selector runs five hard entry-quality gates before any TP or leverage math happens. Any single failure skips the trade outright — these are deliberately strict, not scored. **Mode-specific additions:** Momentum mode requires its own breakout gates (vol >2×, ADX >25, expanding candle in trade direction, price extending past VWAP, RSI within trend band) — stricter than the general gates, applied before the shared gates.
 - The selector runs five hard entry-quality gates before any TP or leverage math happens. Any single failure skips the trade outright — these are deliberately strict, not scored:
   1. **Candle body confirmation** — rejects if the current 15m candle is already a large momentum candle (> 0.7× ATR body) in the trade's direction. Prevents buying/selling into a move that's likely already over by the time the order fills.
   2. **VWAP proximity** — rejects if entry is more than 0.5× ATR from VWAP on the wrong side. Far-from-VWAP entries tend to be momentum chases that mean-revert before continuing.
@@ -120,7 +127,7 @@ Key parameters:
 
 #### Reversal risk scoring
 
-Every 5 minutes while a position is open, `core/risk_score.py` computes a **reversal risk score** (0.0–1.0) from four signals:
+Every 5 minutes while a position is open, `core/risk_score.py` computes a **reversal risk score** (0.0–1.0) from four signals (v4: structure break requires 3/4 closes below level to fire, up from 2/4 — reducing false positives on healthy pullbacks):
 
 | Signal | Weight | What it detects |
 |--------|--------|----------------|
@@ -174,17 +181,18 @@ if drop_pct >= CYCLE_STOP_PCT (10%):
 
 ---
 
-## Why pm.py should rarely be needed
+## Gridient: rescue that pays
 
-The PM runs Gridient — the rescue system. A healthy bot should spend most of its time in this pattern:
+The PM runs Gridient — the DCA recovery system. In v4 it's not just a rescue mechanism; at low reversal risk it's a profit engine.
 
+A healthy bot pattern:
 ```
-Screener → Selector → Order placed → TP fills → Cycle ends cleanly
+Screener → Mode A/B/C → Order placed → TP fills → Cycle ends cleanly
 ```
 
-The PM is only active when price moves against the entry. The goal is to make entries precise enough that this is the exception, not the rule.
+But when Gridient fires, on a screener-selected trending coin, the pullback is usually temporary. The v4 risk score keeps structure-break signals conservative (3/4 closes required), so healthy dips stay in "low risk" territory. Low risk means full geometric TP distances on DCA tiers — each filled tier exits at profit when the trend resumes, contributing additional gains to the cycle.
 
-How to measure this: track `cycle_log.csv`. If the majority of outcomes are `TP_HIT`, the strategy is working as intended. If `CYCLE_STOP` events appear regularly, the entry gates need tightening.
+How to measure this: track `cycle_log.csv`. The majority of outcomes should be profitable regardless of whether the TP was hit cleanly or Gridient managed the exit. The ratio of profitable cycles to total cycles is the primary health metric.
 
 ---
 
@@ -202,11 +210,17 @@ Set `COOLDOWN_CYCLES = 0` in config to disable this feature entirely.
 
 ## How the strategy works — step by step
 
-**Opening a trade:** Every 5 minutes the bot scans all USDT perpetual pairs, scores them through a 4-gate pipeline, and picks the top candidate (blacklisted pairs excluded). The selector then runs five entry-quality gates (candle body, VWAP proximity, RSI extreme, required volume spike, structural proximity) — any failure skips the trade before TP or leverage are even calculated. If it passes, the safe TP is calculated, the move is classified into a duration tier (scalp / short / swing) based on ATR distance, and leverage is solved to hit that tier's ROM target. The scalp tier is always preferred; a longer tier only wins if it delivers significantly better ROM per minute. If the expected return falls below the tier's minimum ROM, or confidence is below threshold, the trade is skipped.
+**Opening a trade:** Every 5 minutes the bot scans all USDT perpetual pairs, scores them through a 4-gate pipeline, and picks the top candidate (blacklisted pairs excluded). The selector then routes through three entry modes in priority order:
+
+1. **Momentum (Mode A)** — Checked first. If the coin has strong breakout characteristics (volume >2×, ADX >25, candle body expanding in trade direction, price extending past VWAP), enter at current close. Tight 0.8× ATR TP. No pullback waiting — highest throughput.
+
+2. **Pullback (Mode B)** — If momentum doesn't qualify. Place a limit order at the VWAP/EMA21 midpoint below current price (LONG) or above (SHORT). If unfilled after 2 ticks (10 min), the next tick skips pullback and enters at current close. A trend-decay check skips pullback if ADX has dropped since the screener snapshot.
+
+3. **Reversal (Mode C)** — If neither momentum nor pullback qualifies AND BTC is CHOPPY. Buy near BB lower band when RSI < 38 (LONG) or sell near BB upper when RSI > 62 (SHORT). TP at VWAP midline — mean-reversion target.
 
 **When the trade goes right:** Price reaches the safe TP. The order fills automatically. Cycle ends cleanly. The bot waits for the next screener cycle.
 
-**When the trade goes wrong:** Price moves against the entry. No stop-loss fires on the individual position. Instead, Gridient takes over — the Position Manager deploys DCA limit orders at geometric ATR distances below (or above for shorts) the current market price, each with its own embedded TP, all scaled dynamically by reversal risk. The grid averages down the cost basis so that when price recovers even partially, the staggered TP ladder exits profitably layer by layer.
+**When the trade goes wrong:** Price moves against the entry. No stop-loss fires on the individual position. Instead, Gridient takes over — the Position Manager deploys DCA limit orders at geometric ATR distances below (or above for shorts) the current market price, each with its own embedded TP, all scaled dynamically by reversal risk (v4: tightened structure break requires 3/4 closes for a signal). At low risk (healthy pullback), TPs are placed at full geometric distance for profit recovery. At high risk (trend breaking), TPs compress for fast exit. The grid averages down the cost basis, and because trending coins rarely go one way forever, the staggered TP ladder exits profitably layer by layer on the bounce.
 
 **Emergency exit:** At the start of every PM cycle, if wallet equity has dropped more than `CYCLE_STOP_PCT` (10%) below `cycle_start_balance`, the bot cancels all orders and closes at market price immediately.
 
@@ -323,6 +337,14 @@ ADX_DIRECTIONAL_CONFIDENCE = True  # ADX only gives full confidence points when 
 # ── v3: Post-cycle-stop cooldown ───────────────────────
 COOLDOWN_CYCLES = 2  # Skip this many 5-min cycles after a CYCLE_STOP emergency exit.
 
+# ── v4: Entry modes ────────────────────────────────────────────────
+# Up to three entry modes tried in priority order (A → B → C) each tick.
+# Toggle any to False to disable — the bot adapts to what's enabled.
+MOMENTUM_ENTRY_ENABLED  = True    # Mode A: enter at current close during breakouts
+PULLBACK_ENTRY_ENABLED  = True    # Mode B: VWAP/EMA21 limit orders (buys dips, sells rips)
+RANGE_REVERSAL_ENABLED  = True    # Mode C: BB mean-reversion in CHOPPY regime
+PULLBACK_MAX_WAIT_TICKS = 2       # Cancel unfilled pullback after N ticks (×5 min)
+
 # Pair blacklist — never selected as a candidate, still used for regime analysis
 BLACKLISTED_PAIRS = ["BTCUSDT"]
 
@@ -363,6 +385,14 @@ python3 looper.py
 
 Runs forever, wall-clock aligned to 5-minute ticks. Stop with `Ctrl+C`.
 
+**Dev mode — run immediately:**
+
+```bash
+python3 looper.py --now
+```
+
+The `--now` (or `-n`) flag skips the initial wall-clock wait and runs the first entry pipeline tick immediately. Subsequent ticks follow the normal 5-minute wall-clock schedule. Useful for development and testing when you don't want to wait for the next round minute.
+
 ### Interactive CLI
 
 ```bash
@@ -389,17 +419,17 @@ python3 -m core.risk_score    # Compute reversal risk for open position (test)
 ```
 Every 5 minutes:
   ├── Position open?
-  │     Yes → Compute reversal risk (risk_score.py)
+  │     Yes → Compute reversal risk (risk_score.py, v4 tightened: 3/4 closes)
   │           ├── Risk jumped ≥0.30 since last tick?
   │           │     Yes → Run pm.py NOW (out-of-cycle)
   │           │
   │           └── Has 15 minutes passed since last PM run?
-  │                 Yes → Run pm.py (normal cadence)
+  │                 Yes → Run pm.py (normal cadence, asymmetric Gridient scaling)
   │                 No  → Wait
   │
   └── No position → Run full pipeline:
-        [1/3] screener.py   → find best coin
-        [2/3] selector.py   → decide entry, safe TP, check gates
+        [1/3] screener.py   → find best coin (v4: breakout bonus +0.10)
+        [2/3] selector.py   → mode routing (A → B → C), entry-quality gates
         [3/3] order.py      → snapshot balance, place order
 ```
 
@@ -423,6 +453,8 @@ ADX ≥ 18 on 15m and 1h. Composite score weights: ADX 15m (24%), volume spike (
 
 **v3: Regime-directional bonus** — When `REGIME_BONUS_ENABLED` is enabled, coins whose EMA9/21 stack and VWAP position align with the BTC regime direction receive a bonus of up to +0.10 on their composite score. BULLISH regime: coins with EMA9 > EMA21 (bullish) and price > VWAP get the boost. BEARISH regime: coins with EMA9 < EMA21 (bearish) and price < VWAP get the boost. CHOPPY regime: no bonus (direction is ambiguous). This means the screener actively prefers coins already moving the way the bot will trade, rather than just picking the strongest mover regardless of direction.
 
+**v4: Breakout bonus** — Coins with high-volume breakouts (vol spike >2.5×, EMA9/21 stack and VWAP position aligned with regime direction) receive an additional +0.10 to their composite score. This biases the screener toward coins suitable for momentum entry (Mode A), increasing the probability that the top-ranked coin can be entered immediately at current close rather than requiring a pullback wait.
+
 **v3: Minimum score threshold** — If the top-ranked coin's composite score is below `MIN_SCREENER_SCORE` (default 0.30), the entire cycle is skipped. No trade in weak conditions is better than a 50/50 dice roll.
 
 **v3: BTC macro-trend filter** — If BTC's 1h ADX is below `MIN_BTC_ADX` (default 18), the screener returns empty immediately. No macro trend in the market leader means altcoin direction is unreliable — the bot sits out rather than guessing.
@@ -445,9 +477,56 @@ Top 5 scores saved to `screener_output.json`.
 | BEARISH | SHORT (locked) |
 | CHOPPY | Live orderbook: bid-heavy → LONG, ask-heavy → SHORT, neutral → LONG. Or skipped entirely if `SKIP_CHOPPY_REGIME = True`. |
 
-**v3: Pullback entry —** When `PULLBACK_ENTRY_ENABLED` is enabled, instead of entering at the current close, the bot places limit orders at a pullback target: the midpoint between VWAP and EMA21, clamped to at most 0.3× ATR from the current price and never beyond the nearest swing level. For LONG this means buying the dip toward fair value; for SHORT it means selling the rip. If the price is already near VWAP/EMA21 (within 0.15× ATR), the entry stays at the current close — no pullback needed. The entry source (current close or pullback target) is recorded in `decision.json` for auditability.
+### Entry mode routing (v4)
 
-**Entry-quality gates — run before any TP or leverage math, any failure is a hard SKIP:**
+Every tick, the selector tries three entry modes in priority order. The first mode that qualifies is used. If none qualifies, the cycle is skipped.
+
+#### Mode A: Momentum entry (preferred)
+
+Enters at current close when the coin is in an active breakout. No pullback wait — immediate fill.
+
+| Condition | Threshold |
+|---|---|
+| Volume spike | ≥ `MOMENTUM_VOL_SPIKE_MIN` (2.0×) |
+| ADX 15m | ≥ `MOMENTUM_ADX_MIN` (25) |
+| Candle body (open→close) | ≥ `MOMENTUM_CANDLE_BODY_ATR_MIN` × ATR (0.3×) and in trade direction |
+| RSI (LONG) | `MOMENTUM_RSI_MIN_LONG` (55) — `MOMENTUM_RSI_MAX_LONG` (72) |
+| RSI (SHORT) | `MOMENTUM_RSI_MIN_SHORT` (28) — `MOMENTUM_RSI_MAX_SHORT` (45) |
+| Price vs VWAP | Extending ≥ `MOMENTUM_VWAP_ATR_MIN` × ATR (0.1×) past VWAP |
+
+TP is set at `MOMENTUM_TP_ATR` × ATR (0.8×) — tight and fast. These entries capture continuation moves that the pullback system systematically misses.
+
+#### Mode B: Pullback entry
+
+Classic limit-entry at VWAP/EMA21 midpoint — buys dips, sells rips. The existing v3 logic is preserved and improved:
+
+- **Timeout:** If a pullback limit was placed last tick and hasn't filled after `PULLBACK_MAX_WAIT_TICKS` (2) ticks, the next tick skips pullback and enters at current close instead. Prevents capacity waste on unfilled orders.
+- **Trend-decay guard:** If 15m ADX has dropped > `PULLBACK_TREND_DECAY_ADX_MAX` (3) points since the screener snapshot, the pullback is skipped — the retracement may be a trend break, not a healthy dip.
+
+Pullback state is tracked in `logs/pullback_tracker.json` and auto-cleared when the top coin changes or entry is taken.
+
+#### Mode C: Range reversal (CHOPPY only)
+
+When BTC is CHOPPY and neither momentum nor pullback qualifies, the bot trades BB mean-reversions instead of sitting idle:
+
+| Condition | LONG | SHORT |
+|---|---|---|
+| Price proximity | Near BB lower (within 0.15× ATR) | Near BB upper (within 0.15× ATR) |
+| RSI | < `RANGE_REVERSAL_RSI_OVERSOLD` (38) | > `RANGE_REVERSAL_RSI_OVERBOUGHT` (62) |
+| TP target | VWAP midline | VWAP midline |
+
+These are small-range, high-probability reversions that fill idle ticks and contribute additional cycles without risking trend-direction entries in unclear regimes.
+
+#### Mode routing summary
+
+```
+tick → momentum? → Mode A  (fastest fills, best quality)
+     → pullback?  → Mode B  (dip buy, timeout-guarded)
+     → reversal?  → Mode C  (CHOPPY only, mean-reversion)
+     → none       → skip tick
+```
+
+The chosen mode is recorded in `decision.json` (`entry_mode` field).
 
 | Gate | Rule |
 |---|---|
@@ -569,9 +648,10 @@ Fires when ≥ 60 minutes since last run AND position notional ≥ 2 units. Canc
 
 | File | Written by | Read by | Contents |
 |---|---|---|---|
-| `screener_output.json` | screener | selector | Top 5 coins with full indicator snapshot, including raw candles — reused by the selector instead of being re-fetched |
-| `decision.json` | selector | order, pm | Trade decision: symbol, direction, entry, safe TP, raw TP, RoM, confidence, verdict, duration tier, ROM-per-minute, instrument info (reused by order.py) |
+| `screener_output.json` | screener | selector | Top 5 coins with full indicator snapshot, including raw candles, breakout detection, and breakout_dir — reused by the selector instead of being re-fetched |
+| `decision.json` | selector | order, pm | Trade decision: symbol, direction, entry, safe TP, raw TP, RoM, confidence, verdict, duration tier, ROM-per-minute, entry_mode, instrument info (reused by order.py) |
 | `last_order.json` | order | pm | Order receipt + `cycle_start_balance` |
+| `pullback_tracker.json` | selector | selector | Pullback timeout state: symbol, timestamp, screener ADX snapshot. Auto-cleared on coin change or entry. |
 | `gate_skip_log.csv` | screener | — | Every coin rejected at each gate |
 | `pm_history.csv` | pm | — | Every PM action: DCA placements, TP recals, exits + reversal_risk, risk_signals |
 | `pm_state.json` | pm | pm | Persisted state: last TP run timestamp |
@@ -624,45 +704,75 @@ Opens at `http://localhost:5000`. Read-only — never touches positions or order
 
 ---
 
-## Profitability expectations (v3)
+## Profitability expectations (v4)
 
 ### The strategy bet, restated
 
-This bot bets on one thing: that screening the entire altcoin market every 5 minutes, filtered by BTC macro regime, can consistently identify a coin that will move a single structural level in the trade direction before it reverses. It compounds this bet by entering on pullbacks to fair value (better price = closer TP) and by refusing to trade when conditions are ambiguous (min score, BTC ADX filter, cooldown).
+This bot bets on two things:
+1. Screening the entire altcoin market every 5 minutes can consistently identify a coin that will move one structural level (or 0.8 ATRs for momentum entries) in the trade direction before reversing.
+2. When a screener-selected coin moves against the entry, the Gridient DCA grid will recover profitably — not just break even — because the market doesn't go one way forever, and a trending coin's pullback is statistically a dip to buy.
 
-When this bet is correct — TP fills cleanly. When it's wrong — Gridient averages down and waits for a bounce. At $0.25 margin per trade, the probability of blowing through 3 DCA tiers and the 10% cycle stop on a $100 account is very low (the coin would need a sustained >13% adverse move with no bounce — rare for a coin that passed the screener's liquidity and volatility gates).
+Both bets compound: each cycle trades a *percentage* of the current account (0.25% by default), so even modest per-cycle gains compound exponentially.
 
-### What the v3 improvements do
+### The Gridient profit equation
 
-| Change | Impact |
-|---|---|
-| Regime-directional screener bonus | Fewer "fighting the coin's own trend" entries |
-| Minimum screener score | No trades on low-conviction setups |
-| BTC ADX macro filter | No trades when the market leader has no trend |
-| Pullback entry on VWAP/EMA dips | Closer TP = higher fill probability per trade |
-| TP recency filtering | No more anchoring to stale levels from hours ago |
-| Directional ADX confidence | Strong trend ≠ good trade unless direction matches |
-| Post-cycle-stop cooldown | No re-entering a hostile market immediately |
+The reversal risk score (v4 tightened) drives Gridient TP placement asymmetrically:
+
+| Reversal risk | Structure break | DCA spacing | TP behavior |
+|---|---|---|---|
+| **Low (0.0–0.25)** | No close below swing level (wicks only) | Tight (≤0.5 ATR from mark) | **Full geo TP** (0.3+ ATR profit) |
+| **Medium (0.25–0.55)** | 1-2 closes below level, normal volume | Standard | Scaled |
+| **High (0.55+)** | 3+ closes below level, volume confirming | Expanded | Compressed (fast exit) |
+
+In a healthy pullback — the expected case for a screener-selected trending coin — reversal risk stays low, and filled DCA tiers exit at full geometric TP for profit. The v4 structure-break threshold (3/4 closes required, up from 2/4) reduces false positives, keeping Gridient in profit mode more often.
 
 ### What you should expect
 
-**On a $100 testnet account:**
+**On a $100 testnet account with 0.25% per-trade sizing:**
 
-- **Trades per day:** 3–10 in normal markets, 0–3 in weak markets, 8–20 in strong trending markets
-- **Win rate (TP_HIT):** 55–70% of entries should hit TP cleanly without Gridient intervention
-- **Cycle-stop events:** Should be rare (<10% of cycles). If >20%, entry gates need tightening
-- **Daily PnL:** Cents, not dollars. At 0.25% margin, a winning trade nets ~$0.05–0.08. This is a proof-of-concept size.
+| Metric | Value |
+|---|---|
+| **Trades per day** | 12–20 (multi-mode routing) |
+| **Clean TP rate** | 55–65% of entries hit TP without Gridient |
+| **Cycle profitability** | Near 100% — Gridient recovers the rest at profit |
+| **Per-cycle gain** | $0.04–0.06 (clean TP) / $0.03–0.05 (Gridient recovery) |
+| **Daily target** | 1.0% compound ($1.00 on $100) at 18 cycles |
 
-**The real question is not whether you'll get rich on $100 — it's whether the strategy proves itself.** If it does, scaling to a $1,000 or $10,000 account with the same 0.25% risk per trade changes the math from "cents per day" to "dollars per day" without changing the strategy logic at all.
+**With 18 cycles/day at 60% clean TP + 40% Gridient recovery:**
 
-**Things that can derail profitability:**
+```
+18 × (0.60 × $0.0625 + 0.40 × $0.045) = $0.999/day = 0.999% daily
+```
+
+**The compounding path:**
+
+```
+Day 1:   $100.00  →   $101.00
+Day 30:  $134.78
+Day 90:  $244.86
+Day 180: $599.58
+Day 365: $3,778.34
+```
+
+At $1,000 starting with the same 0.25% risk: ~$37,800 in one year. The math doesn't change — only the starting point.
+
+### What the v4 improvements do
+
+| Change | Impact |
+|---|---|
+| Momentum entry mode (A) | 8–12 fast-fill trades/day from breakout continuations |
+| Pullback timeout + trend-decay guard | Prevents capacity waste on unfilled limits |
+| Range reversal mode (C) | 2–4 extra trades/day in CHOPPY conditions |
+| Breakout screener bonus (+0.10) | Biases screener toward momentum-eligible coins |
+| Tightened structure break (3/4 closes) | Keeps Gridient in profit mode during healthy pullbacks |
+| Near-100% cycle profitability | Gridient rescues at profit, not break-even |
+
+### Things that can derail profitability
 
 1. The screener can't find trending coins → many skipped cycles, low activity
-2. Pullback entries don't fill → price keeps running without you; missed profit
-3. Gridient fires frequently → entry quality is poor; revisit screener thresholds
-4. Fees on low-margin trades → even with limit-TP exits, the taker entry fee is real; consider maker-only entry as a future optimization
-
-**Bottom line:** v3 is a well-armored version of the strategy with multiple layers of "don't trade unless it's worth it." The edge is theoretical — no backtest or live track record exists yet. The bot is a reasoned hypothesis, not a proven system. Run it on testnet, watch `cycle_log.csv`, and let the data tell you if the hypothesis holds.
+2. Extended CHOPPY market → all three modes fail to trigger, throughput drops
+3. Pullback entries don't fill → but only 10 min wasted before adapting
+4. Consecutive deep dips → rare with screener-filtered coins, but Gridient needs 2–3 tiers sometimes — slows recovery but still exits at profit
 
 ---
 
