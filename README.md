@@ -255,7 +255,12 @@ btb-g-v2/
 │   ├── gate_skip_log.csv      ← Screener gate rejections
 │   ├── pm_history.csv         ← Every PM action with prices and reasons
 │   ├── pm_state.json          ← Persisted PM state (grid age, last TP run)
-│   └── cycle_log.csv          ← Per-cycle outcome: start balance, end balance, PnL
+│   ├── cycle_log.csv          ← Per-cycle outcome: start balance, end balance, PnL
+│   ├── tick_log.csv           ← Every 5-minute tick: what happened and why
+│   └── heartbeat              ← Last-tick timestamp (detect bot death)
+│
+├── scripts/
+│   └── summary.py             ← Monitoring: tick counts, cycle stats, heartbeat check
 │
 ├── paths.py              ← All file path constants in one place
 ├── config.py             ← Your credentials and settings (never commit)
@@ -399,7 +404,7 @@ The `--now` (or `-n`) flag skips the initial wall-clock wait and runs the first 
 python3 main.py
 ```
 
-Options: run pipeline once, start looper, view PnL history.
+Options: run pipeline once, start looper, view PnL history, display monitoring summary.
 
 ### Individual stages (for testing)
 
@@ -410,6 +415,8 @@ python3 -m flow.order         # Place entry  → logs/last_order.json
 python3 -m flow.pm            # Run PM once
 python3 -m flow.pnl           # Fetch PnL history
 python3 -m core.risk_score    # Compute reversal risk for open position (test)
+python3 scripts/summary.py         # All-time monitoring summary
+python3 scripts/summary.py --today # Today only
 ```
 
 ---
@@ -656,8 +663,86 @@ Fires when ≥ 60 minutes since last run AND position notional ≥ 2 units. Canc
 | `pm_history.csv` | pm | — | Every PM action: DCA placements, TP recals, exits + reversal_risk, risk_signals |
 | `pm_state.json` | pm | pm | Persisted state: last TP run timestamp |
 | `cycle_log.csv` | pm | dashboard | Per-cycle: start balance, end balance, PnL USD, PnL %, outcome, reversal_risk, risk_adjusted |
+| `tick_log.csv` | looper | summary | Every 5-min tick: has_position, action (TRADE_PLACED, SCREENER_EMPTY, SELECTOR_SKIP, ORDER_FAILED, COOLDOWN, PM_RAN, PM_SKIPPED, etc.), details |
+| `heartbeat` | looper | summary / human | Last-tick UTC timestamp. Stale (>7 min) = bot died or frozen. |
 
 **Key metric to watch:** In `cycle_log.csv`, the ratio of `TP_HIT` to `CYCLE_STOP` outcomes is your primary signal of entry quality. A healthy bot sees `CYCLE_STOP` rarely.
+
+### Monitoring (via summary script and heartbeat)
+
+The **summary script** aggregates all log files into a single report:
+
+```bash
+python3 scripts/summary.py         # All-time stats
+python3 scripts/summary.py --today # Today only
+python3 scripts/summary.py --today --detail  # Today + per-cycle breakdown
+```
+
+Example output:
+
+```
+══════════════════════════════════════════════════
+  🤖  BTB-G Monitoring Summary (2026-07-03)
+══════════════════════════════════════════════════
+
+  📊  Tick Activity
+  Total ticks logged   :   288
+    Entry pipeline     :   250
+    Position open (PM) :    38
+
+  🎯  Entry Pipeline
+  TRADE_PLACED         :    18
+  SCREENER_EMPTY       :    45
+  SELECTOR_SKIP        :   180
+  ORDER_FAILED         :     2
+  COOLDOWN             :     5
+
+  💰  Cycle Outcomes
+  Total cycles         :    18
+  TP_HIT               :    15  (83%)
+  Gridient involved    :     3
+  CYCLE_STOP           :     0
+  Total PnL            : +$1.2345
+
+  💓  Heartbeat
+  OK (12s ago, last tick 2026-07-03 14:30:00 UTC)
+```
+
+**What this tells you:**
+
+- **TRADE_PLACED count** — trades entered per day. Compare to the 12–20 target.
+- **SELECTOR_SKIP** — high numbers mean the market isn't producing quality setups. Normal; the bot should skip most ticks.
+- **SCREENER_EMPTY** — BTC ADX too low, CHOPPY with skip enabled, or blanket market unfavourable.
+- **TP_HIT vs Gridient ratio** — how often Gridient was needed. A healthy bot shows mostly TP_HIT.
+- **CYCLE_STOP** — should be zero or near-zero in normal market conditions.
+- **Total PnL** — cumulative profit from all completed cycles.
+
+Also available from the interactive CLI (`python3 main.py`, option 4).
+
+#### Detecting a dead bot (Termux background kills)
+
+The looper writes a **heartbeat file** (`logs/heartbeat`) at the start of every tick. A fresh heartbeat means the bot is alive:
+
+```bash
+cat logs/heartbeat                    # Last tick timestamp
+stat -c %Y logs/heartbeat             # Unix timestamp of last write
+
+# One-liner: age in seconds
+echo $(( $(date +%s) - $(stat -c %Y logs/heartbeat) ))
+```
+
+If the heartbeat is **older than ~7 minutes** (one tick interval + grace), the bot has been killed by the OS. Restart it with `python3 looper.py`.
+
+You can also pipe this into a simple watchdog script:
+
+```bash
+# Run in cron or a separate Termux session every 10 minutes
+HEART_AGE=$(( $(date +%s) - $(stat -c %Y /path/to/logs/heartbeat) ))
+if [ "$HEART_AGE" -gt 420 ]; then
+    echo "Bot dead — restarting" >> /path/to/watchdog.log
+    cd /path/to/btb-g-v1 && nohup python3 looper.py &
+fi
+```
 
 ---
 

@@ -18,11 +18,12 @@ import sys
 import time
 import traceback
 import os
+import csv
 from datetime import datetime, timezone
 
 from core import exchange, screener, risk_score
 from flow import selector, order, pm
-from paths import COOLDOWN
+from paths import COOLDOWN, TICK_LOG, HEARTBEAT
 
 # ── Timing ────────────────────────────────────────────────────────────────────
 CHECK_INTERVAL_S = 5 * 60    # How often to check position / run pipeline
@@ -65,12 +66,38 @@ def _check_cooldown():
         return False, ""
 
 
+def _update_heartbeat():
+    """Write current UTC timestamp to heartbeat file."""
+    try:
+        with open(HEARTBEAT, "w") as f:
+            f.write(datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC") + "\n")
+    except Exception:
+        pass
+
+
+def _log_tick(has_position, action, details=""):
+    """Append one row to tick_log.csv."""
+    new = not os.path.exists(TICK_LOG) or os.path.getsize(TICK_LOG) == 0
+    try:
+        with open(TICK_LOG, "a", newline="") as f:
+            w = csv.writer(f)
+            if new:
+                w.writerow(["timestamp", "has_position", "action", "details"])
+            w.writerow([datetime.now(timezone.utc).isoformat(),
+                        str(has_position), action, details])
+    except Exception:
+        pass
+
+
 # ── Pipeline ──────────────────────────────────────────────────────────────────
 
 def run_pipeline():
     """
     Full entry pipeline: screener → selector → order.
-    Returns True if an order was placed, False otherwise.
+    Returns a status string:
+        TRADE_PLACED | SCREENER_EMPTY | SCREENER_ERROR |
+        SELECTOR_SKIP | SELECTOR_ERROR |
+        ORDER_FAILED | ORDER_ERROR
     """
     print(f"\n{'━'*52}")
     print(f"  🚀  NO POSITION — Running entry pipeline")
@@ -82,13 +109,13 @@ def run_pipeline():
         result = screener.run()
         if not result:
             print("  ⛔  Screener: no candidates. Skipping cycle.")
-            return False
+            return "SCREENER_EMPTY"
         coins = result
         print(f"  ✅  Screener done — {len(coins)} candidate(s).")
     except Exception as e:
         print(f"  ❌  Screener error: {e}")
         traceback.print_exc()
-        return False
+        return "SCREENER_ERROR"
 
     # 2. Selector
     print("\n[2/3] 📐  Selector …")
@@ -96,13 +123,13 @@ def run_pipeline():
         decision = selector.run()
         if not decision:
             print("  ⛔  Selector: no trade (SKIP or gate failed). Waiting.")
-            return False
+            return "SELECTOR_SKIP"
         print(f"  ✅  Decision: {decision['symbol']} {decision['direction']} "
               f"| RoM {decision.get('rom_pct')}% | conf {decision.get('confidence')}/100")
     except Exception as e:
         print(f"  ❌  Selector error: {e}")
         traceback.print_exc()
-        return False
+        return "SELECTOR_ERROR"
 
     # 3. Order
     print("\n[3/3] 📤  Placing order …")
@@ -110,13 +137,13 @@ def run_pipeline():
         result = order.run(auto=True)
         if not result:
             print("  ⛔  Order not placed.")
-            return False
+            return "ORDER_FAILED"
         print(f"  ✅  Order placed — {result.get('symbol')} ID:{result.get('order_id')}")
-        return True
+        return "TRADE_PLACED"
     except Exception as e:
         print(f"  ❌  Order error: {e}")
         traceback.print_exc()
-        return False
+        return "ORDER_ERROR"
 
 
 # ── Main loop ─────────────────────────────────────────────────────────────────
@@ -144,6 +171,7 @@ def run(force_now=False):
 
     while True:
         tick_start = time.time()
+        _update_heartbeat()
         print(f"\n{'─'*52}")
         print(f"  🕐  Tick — {now_str()}")
         print(f"{'─'*52}")
@@ -179,9 +207,13 @@ def run(force_now=False):
                         risk_signals=risk_signals,
                     )
                     last_pm_run = time.time()
+                    _log_tick(True, "PM_EARLY" if trigger_early else "PM_RAN",
+                              f"reversal_risk={reversal_risk}")
                 else:
                     remaining = PM_INTERVAL_S - int(pm_elapsed)
                     print(f"  ⏸️   PM not due yet — {remaining}s remaining.")
+                    _log_tick(True, "PM_SKIPPED",
+                              f"{remaining}s remaining, risk={reversal_risk}")
             else:
                 print(f"  🟢  No active position.")
                 last_reversal_risk = 0.0  # Reset when position closes
@@ -189,8 +221,10 @@ def run(force_now=False):
                 cooling, reason = _check_cooldown()
                 if cooling:
                     print(f"  🧊  {reason}")
+                    _log_tick(False, "COOLDOWN", reason)
                 else:
-                    run_pipeline()
+                    status = run_pipeline()
+                    _log_tick(False, status)
 
         except KeyboardInterrupt:
             raise
@@ -198,6 +232,7 @@ def run(force_now=False):
             print(f"\n  ⚠️  Unhandled error in tick: {e}")
             traceback.print_exc()
             print("  Continuing to next tick …")
+            _log_tick(False, "ERROR", str(e))
 
         sleep_until_next_tick(CHECK_INTERVAL_S)
 

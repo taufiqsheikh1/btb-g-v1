@@ -12,8 +12,15 @@ Run:
 """
 
 import traceback
+import os
+import sys
+
+# Allow importing from scripts/ without __init__.py
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "scripts"))
+
 from core import screener
 from flow import selector, order, pnl
+import summary
 import looper
 
 
@@ -65,6 +72,13 @@ def view_pnl():
         print(f"  ❌  PnL fetch failed: {e}")
 
 
+def view_summary():
+    try:
+        summary.run(today_only=False, detail=True)
+    except Exception as e:
+        print(f"  ❌  Summary failed: {e}")
+
+
 def show_menu():
     print(f"\n{'═'*42}")
     print(f"  🤖  BTB-G — Algo Scalping Bot")
@@ -72,7 +86,8 @@ def show_menu():
     print("  [1]  Run pipeline once (auto)")
     print("  [2]  Start looper (autonomous)")
     print("  [3]  View PnL history")
-    print("  [4]  Exit")
+    print("  [4]  View monitoring summary")
+    print("  [5]  Exit")
     print(f"{'═'*42}")
 
 
@@ -92,6 +107,8 @@ def main():
         elif choice == "3":
             view_pnl()
         elif choice == "4":
+            view_summary()
+        elif choice == "5":
             print("\n  Goodbye.\n")
             break
         else:

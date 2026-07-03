@@ -29,5 +29,9 @@ COOLDOWN         = os.path.join(LOGS, "cooldown.json")    # pm → looper
 # ── Pullback tracking (v4) ────────────────────────────────────────────────────
 PULLBACK_TRACKER = os.path.join(LOGS, "pullback_tracker.json")  # selector → selector
 
+# ── Monitoring (v4) ──────────────────────────────────────────────────────────
+TICK_LOG         = os.path.join(LOGS, "tick_log.csv")     # every tick outcome
+HEARTBEAT        = os.path.join(LOGS, "heartbeat")        # last-tick timestamp
+
 # ── Legacy alias (keeps dashboard and pnl.py working without changes) ─────────
 GEMINI_DECISION  = DECISION
