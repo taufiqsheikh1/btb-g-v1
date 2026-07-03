@@ -56,7 +56,7 @@ Runs Flask on `0.0.0.0:5000`. API endpoints:
 | `/live` | GET | Serves `static/live.html` (monitoring page) |
 | `/api/stats` | GET | Returns computed stats JSON (optional `?from_ms=<unix_ms>`) |
 | `/api/refresh` | POST | Fetches new trades from Bybit, then returns updated stats |
-| `/api/bot/status` | GET | Returns looper state: running, pid, last_tick, position, today stats |
+| `/api/bot/status` | GET | Returns looper state, wallet balance, live position (unrealised PnL, liq price, mark price), PM grid state, tick rate, today stats, activity log |
 | `/api/looper/start` | POST | Starts the looper in a background daemon thread |
 | `/api/looper/stop` | POST | Signals the looper to stop gracefully |
 | `/api/pipeline/once` | POST | Runs one pipeline tick inline (entry → order) |
@@ -78,12 +78,13 @@ Runs Flask on `0.0.0.0:5000`. API endpoints:
 
 ### Looper controller
 
-The dashboard can manage the bot's looper directly from the browser:
+Both pages can control the bot's looper directly from the browser:
 
 - **LooperController** (`dash/app.py`) — a background daemon thread that runs `looper.run()`
-- **Status polling** — `/api/bot/status` is polled every 10 seconds by the frontend
+- **Start / Stop** — `index.html` has a control strip at the top; `live.html` has a dedicated control bar with Start/Stop toggle and Run Once (↻) button
+- **Status polling** — `/api/bot/status` is polled every 10 seconds by both pages; the live endpoint now returns wallet balance, live Bybit position data (unrealised PnL, liquidation price, mark price), PM grid state, and tick rate
 - **Safe shutdown** — the looper checks a `stop_event` flag every tick; sleep is interruptible
-- **Pipeline once** — runs the full entry pipeline (screener → selector → order) without starting the looper
+- **Pipeline once** — runs the full entry pipeline (screener → selector → order) without starting the looper; available from both pages
 
 ### Frontend (`static/`)
 
@@ -103,14 +104,18 @@ Single-page app — no build step, no framework. Loaded scripts:
 5. **Avg Trade** — average win vs average loss in USDT with a visual ratio bar.
 6. **Direction** — Long vs Short PnL bars with trade counts.
 
-**Live page (live.html):**
+**Live page (`live.html`):**
 
-A dedicated monitoring page at `/live` with:
-- Bot status (running / stopped), last tick time, uptime
-- Current position: symbol, side, entry, PnL, grid tiers
-- Recent tick log (last 20 entries)
-- Today's cycle stats: trades, wins, PnL
-- Auto-refresh every 10 seconds
+A dedicated monitoring page at `/live` with a full set of live controls and metrics:
+
+- **Control bar** — Start/Stop toggle and Run Once (↻) button; pulsing green dot when running, BTC regime and active position inline
+- **Status bar** — heartbeat age, total tick count, tick rate (ticks/hour), uptime estimate
+- **Account overview** — 3-column cards for live wallet balance, today's PnL (color-coded), and trade count / TP hits
+- **Market context** — color-coded badges for BTC regime (TREND/green, RANGING/amber), active cooldown, stale heartbeat alerts
+- **Position card** — 6-stat grid when a position is open: entry price, mark price, unrealised PnL, size, leverage, liquidation price. Also shows grid tier level from PM state (last grid price + placement time)
+- **Today stats** — 6-block grid: ticks, trades, TP hits, cycle stops, PnL, TP rate
+- **Activity feed** — scrollable, color-coded (`live-feed-trade` green, `live-feed-error` red, etc.) recent tick log (last 20 actions)
+- Auto-refresh and control-status fetch every 10 seconds; poll endpoint includes live exchange data (wallet balance, Bybit position details)
 
 ### Manual updater (`pnl.py`)
 

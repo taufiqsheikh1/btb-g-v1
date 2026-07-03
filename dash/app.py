@@ -24,8 +24,8 @@ import csv
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from flask import Flask, jsonify, send_from_directory, request
-from core.exchange import get_wallet_balance_usdt, _session as _bybit_session
-from paths import PNL_DB, TICK_LOG, HEARTBEAT, LAST_ORDER, DECISION, COOLDOWN, CYCLE_LOG, SCREENER_OUTPUT
+from core.exchange import get_wallet_balance_usdt, get_positions, _session as _bybit_session
+from paths import PNL_DB, TICK_LOG, HEARTBEAT, LAST_ORDER, DECISION, COOLDOWN, CYCLE_LOG, SCREENER_OUTPUT, PM_STATE
 from dash.db import get_conn, latest_stored_ms, fetch_range, insert_records
 
 _here   = _os.path.dirname(_os.path.abspath(__file__))
@@ -171,6 +171,37 @@ def get_bot_status():
 
     cooling = _os.path.exists(COOLDOWN)
 
+    # Wallet balance
+    wallet_balance = None
+    try:
+        wb = fetch_wallet_balance()
+        if wb:
+            wallet_balance = wb.get("total_wallet_balance") or wb.get("available_balance")
+    except Exception:
+        pass
+
+    # Live position from Bybit (unrealized PnL, mark price, liq price, etc.)
+    position_details = None
+    try:
+        positions = get_positions()
+        if positions:
+            p = positions[0]
+            position_details = {
+                "symbol":       p.get("symbol"),
+                "side":         p.get("side"),
+                "size":         float(p.get("size", 0)),
+                "entry_price":  float(p.get("avgPrice", 0)),
+                "mark_price":   float(p.get("markPrice", 0)),
+                "unrealized_pnl": round(float(p.get("unrealisedPnl", 0)), 4),
+                "liq_price":    float(p.get("liqPrice", 0)) if p.get("liqPrice") else None,
+                "leverage":     float(p.get("leverage", "1")),
+            }
+    except Exception:
+        pass
+
+    # PM state — grid tiers
+    pm_state = _read_json(PM_STATE)
+
     # Load ticks once for position detection + today stats + last-tick display
     ticks      = _read_csv_last(TICK_LOG, n=500)
     has_pos    = False
@@ -220,8 +251,17 @@ def get_bot_status():
 
     today_stats["pnl"] = round(today_stats["pnl"], 4)
 
+    # Tick rate — ticks in last hour
+    tick_rate = 0
+    one_hour_ago = datetime.now(timezone.utc) - timedelta(hours=1)
+    one_hour_key = one_hour_ago.strftime("%Y-%m-%dT%H")
+    for t in ticks:
+        ts = t.get("timestamp", "")
+        if ts >= one_hour_key:
+            tick_rate += 1
+
     last_ticks = []
-    for t in ticks[-10:]:
+    for t in ticks[-20:]:
         ts = t.get("timestamp", "")
         time_str = ts[11:16] if len(ts) >= 16 else ts
         last_ticks.append({
@@ -231,16 +271,20 @@ def get_bot_status():
         })
 
     return {
-        "looper_running": looper_is_running(),
-        "heartbeat_ok": hb_ok,
+        "looper_running":    looper_is_running(),
+        "heartbeat_ok":      hb_ok,
         "heartbeat_age_seconds": round(hb_age, 1) if hb_age else None,
         "heartbeat_age_minutes": round(hb_age / 60, 1) if hb_age else None,
-        "btc_regime": regime,
-        "cooldown_active": cooling,
-        "has_position": pos is not None,
-        "position": pos,
-        "today": today_stats,
-        "last_ticks": last_ticks,
+        "btc_regime":        regime,
+        "cooldown_active":   cooling,
+        "wallet_balance":    wallet_balance,
+        "has_position":      pos is not None,
+        "position":          pos,
+        "position_details":  position_details,
+        "pm_state":          pm_state if pm_state else None,
+        "tick_rate":         tick_rate,
+        "today":             today_stats,
+        "last_ticks":        last_ticks,
     }
 
 

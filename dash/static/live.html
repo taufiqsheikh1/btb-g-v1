@@ -5,148 +5,373 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>BTB-G · Live</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="style.css" />
 </head>
 <body class="live-page">
 
   <header>
     <span class="wordmark">BTB<span class="accent">·</span>G <span class="page-label">live</span></span>
-    <a class="back-link" href="/">← dashboard</a>
+    <a class="back-link" href="/">dashboard</a>
   </header>
 
   <main id="live-main">
 
-    <section class="live-status">
-      <div class="live-status-row">
-        <span class="live-dot" id="ld-dot"></span>
-        <span class="live-status-text" id="ld-status">Loading…</span>
-        <span class="live-meta" id="ld-uptime"></span>
+    <!-- ═══ Control bar ═══ -->
+    <div class="ctrl-bar" id="ctrl-bar">
+      <div class="ctrl-left">
+        <span class="ctrl-dot" id="ctrl-dot"></span>
+        <span class="ctrl-status" id="ctrl-status">Loading…</span>
+        <span class="ctrl-sep">·</span>
+        <span class="ctrl-meta" id="ctrl-meta">—</span>
       </div>
-      <div class="live-quick-stats" id="ld-quick"></div>
-    </section>
-
-    <section class="live-section" id="ld-position-section" style="display:none">
-      <span class="section-label">📊 Position</span>
-      <div class="live-card" id="ld-position"></div>
-    </section>
-
-    <section class="live-section">
-      <span class="section-label">📋 Recent ticks</span>
-      <div class="live-table-wrap">
-        <table class="live-table" id="ld-ticks">
-          <thead><tr><th>Time</th><th>Position</th><th>Action</th><th>Details</th></tr></thead>
-          <tbody></tbody>
-        </table>
+      <div class="ctrl-right">
+        <button class="ctrl-btn ctrl-btn-once" id="ctrl-once" onclick="runOnce()" title="Run pipeline once">&#x21bb;</button>
+        <button class="ctrl-btn" id="ctrl-toggle" onclick="toggleLooper()">—</button>
       </div>
-    </section>
+    </div>
 
-    <section class="live-section">
-      <span class="section-label">📈 Today</span>
-      <div class="live-card" id="ld-today"></div>
-    </section>
+    <!-- ═══ Status bar ═══ -->
+    <div class="lv-status">
+      <div class="lv-status-item">
+        <span class="lv-tag">heartbeat</span>
+        <span class="lv-stat" id="lv-heartbeat">—</span>
+      </div>
+      <div class="lv-status-item">
+        <span class="lv-tag">ticks</span>
+        <span class="lv-stat" id="lv-ticks">0</span>
+      </div>
+      <div class="lv-status-item">
+        <span class="lv-tag">rate</span>
+        <span class="lv-stat" id="lv-rate">—</span>
+      </div>
+      <div class="lv-status-item">
+        <span class="lv-tag">uptime</span>
+        <span class="lv-stat" id="lv-uptime">—</span>
+      </div>
+    </div>
 
-    <div class="live-refresh-status" id="ld-refresh"></div>
+    <!-- ═══ Account overview ═══ -->
+    <div class="lv-accounts">
+      <div class="lv-acct">
+        <span class="lv-acct-label">Balance</span>
+        <span class="lv-acct-value" id="lv-balance">—</span>
+        <span class="lv-acct-unit">USDT</span>
+      </div>
+      <div class="lv-acct">
+        <span class="lv-acct-label">Today PnL</span>
+        <span class="lv-acct-value" id="lv-today-pnl">—</span>
+        <span class="lv-acct-unit" id="lv-today-unit">USDT</span>
+      </div>
+      <div class="lv-acct">
+        <span class="lv-acct-label">Trades / TP</span>
+        <span class="lv-acct-value" id="lv-trades">0</span>
+        <span class="lv-acct-unit">today</span>
+      </div>
+    </div>
+
+    <!-- ═══ Market context ═══ -->
+    <div class="lv-market" id="lv-market">
+      <span class="lv-badge" id="lv-btc-badge" style="display:none">—</span>
+      <span class="lv-badge lv-badge-warn" id="lv-cool-badge" style="display:none">cooldown active</span>
+      <span class="lv-badge lv-badge-err" id="lv-hb-badge" style="display:none">heartbeat stale</span>
+    </div>
+
+    <!-- ═══ Position ═══ -->
+    <div class="lv-position" id="lv-pos-section" style="display:none">
+      <div class="lv-pos-head">
+        <span class="lv-head-label">Position</span>
+        <span class="lv-head-side" id="lv-pos-side">—</span>
+      </div>
+      <div class="lv-pos-card" id="lv-pos-card"></div>
+    </div>
+
+    <!-- ═══ Today stats ═══ -->
+    <div class="lv-today">
+      <span class="lv-section-title">Today</span>
+      <div class="lv-today-grid" id="lv-today-grid"></div>
+    </div>
+
+    <!-- ═══ Activity feed ═══ -->
+    <div class="lv-feed-section">
+      <div class="lv-feed-header">
+        <span class="lv-section-title">Activity</span>
+        <span class="lv-feed-count" id="lv-feed-count">0 ticks</span>
+      </div>
+      <div class="lv-feed" id="lv-feed"></div>
+    </div>
+
+    <!-- ═══ Footer ═══ -->
+    <div class="lv-footer" id="lv-footer"></div>
 
   </main>
 
+  <!-- ════════════════════════════════════════════════════════ -->
   <script>
-    const DASH = "{{ url_for('index') }}".replace("{{ url_for('index') }}", "/");
-    let lastRefresh = null;
+    /* ── State ───────────────────────────────────────────── */
+    var _looperRunning = false;
+    var _fetchingCtrl = false;
+    var _fetchingOnce = false;
 
-    async function fetchStatus() {
-      try {
-        const r = await fetch("/api/bot/status");
-        const d = await r.json();
-        renderStatus(d);
-      } catch (e) {
-        document.getElementById("ld-status").textContent = "Connection error";
-      }
-      lastRefresh = new Date();
-      document.getElementById("ld-refresh").textContent =
-        "Updated " + lastRefresh.toLocaleTimeString();
+    function $(id) { return document.getElementById(id); }
+    var t0 = Date.now();
+
+    /* ── Formatting ──────────────────────────────────────── */
+    function setColor(el, val) {
+      el.classList.remove("is-pos", "is-neg");
+      if (val == null) return;
+      el.classList.add(parseFloat(val) >= 0 ? "is-pos" : "is-neg");
+    }
+    function fmtP(n) {
+      if (n == null) return "—";
+      var v = parseFloat(n);
+      return (v >= 0 ? "+" : "") + v.toFixed(2);
+    }
+    function fmtN(n) {
+      if (n == null) return "—";
+      return parseFloat(n).toFixed(2);
+    }
+    function agoStr(ts) {
+      if (!ts) return "";
+      var s = Math.floor(Date.now() / 1000 - ts);
+      if (s < 60) return s + "s";
+      if (s < 3600) return Math.floor(s / 60) + "m";
+      return Math.floor(s / 3600) + "h";
     }
 
-    function renderStatus(d) {
-      // Dot + status
-      const dot = document.getElementById("ld-dot");
-      const st = document.getElementById("ld-status");
-      const ut = document.getElementById("ld-uptime");
-      dot.className = "live-dot";
+    /* ── Fetch main status ───────────────────────────────── */
+    async function fetchAll() {
+      try {
+        var r = await fetch("/api/bot/status");
+        var d = await r.json();
+        render(d);
+      } catch (e) {
+        $("ctrl-status").textContent = "Connection error";
+      }
+      $("lv-footer").textContent = "Updated " + new Date().toLocaleTimeString();
+    }
+
+    /* ── Render everything ───────────────────────────────── */
+    function render(d) {
+      /* ── Control bar ── */
+      var dot = $("ctrl-dot");
+      var st  = $("ctrl-status");
+      var meta = $("ctrl-meta");
+      dot.className = "ctrl-dot";
       if (d.looper_running) {
-        dot.classList.add("running");
-        st.textContent = "Looper running";
+        dot.classList.add("run");
+        st.textContent = "Running";
       } else {
-        dot.classList.add("stopped");
-        st.textContent = "Looper stopped";
+        dot.classList.add("stop");
+        st.textContent = "Stopped";
       }
-      if (d.heartbeat_ok) {
-        ut.textContent = "· heartbeat " + d.heartbeat_age_seconds + "s ago";
-      } else if (d.heartbeat_age_seconds !== null) {
-        ut.textContent = "· heartbeat stale: " + d.heartbeat_age_minutes + "m ago";
-        ut.style.color = "var(--red)";
+      _looperRunning = d.looper_running;
+      updateToggleBtn();
+
+      var metaParts = [];
+      if (d.btc_regime) metaParts.push(d.btc_regime);
+      if (d.cooldown_active) metaParts.push("cooldown");
+      if (d.has_position && d.position) metaParts.push((d.position.symbol || "") + " " + (d.position.direction || ""));
+      meta.textContent = metaParts.length ? metaParts.join(" · ") : "—";
+
+      /* ── Status bar ── */
+      if (d.heartbeat_age_seconds != null) {
+        var hb = d.heartbeat_ok ? d.heartbeat_age_seconds.toFixed(0) + "s" : d.heartbeat_age_minutes.toFixed(0) + "m stale";
+        $("lv-heartbeat").textContent = hb;
+        $("lv-heartbeat").style.color = d.heartbeat_ok ? "" : "var(--red)";
+      } else {
+        $("lv-heartbeat").textContent = "—";
+      }
+      $("lv-ticks").textContent = d.today ? d.today.tick_count : 0;
+      $("lv-rate").textContent = d.tick_rate ? d.tick_rate + "/h" : "—";
+      var up = "";
+      if (d.heartbeat_ok && d.heartbeat_age_seconds != null) {
+        var s = d.heartbeat_age_seconds;
+        if (s < 60) up = "online";
+        else if (s < 3600) up = Math.floor(s / 60) + "m";
+        else up = Math.floor(s / 3600) + "h";
+      } else if (d.heartbeat_age_minutes != null) {
+        up = (d.heartbeat_age_minutes > 1 ? d.heartbeat_age_minutes.toFixed(0) + "m" : "1m") + " stale";
+      }
+      $("lv-uptime").textContent = up || "—";
+      $("lv-uptime").style.color = (up && up.indexOf("stale") >= 0) ? "var(--red)" : "";
+
+      /* ── Account cards ── */
+      var balEl = $("lv-balance");
+      if (d.wallet_balance != null) {
+        balEl.textContent = fmtN(d.wallet_balance);
+        balEl.classList.remove("na");
+      } else {
+        balEl.textContent = "—";
+        balEl.classList.add("na");
       }
 
-      // Quick stats
-      const q = document.getElementById("ld-quick");
-      q.innerHTML = [
-        "Ticks today: <b>" + (d.today.tick_count || 0) + "</b>",
-        "Trades: <b>" + (d.today.trades || 0) + "</b>",
-        "TP hit: <b>" + (d.today.tp_hit || 0) + "</b>",
-        "Stops: <b>" + (d.today.cycle_stops || 0) + "</b>",
-        "PnL: <b>$" + (d.today.pnl || 0).toFixed(4) + "</b>",
-      ].join(" · ");
+      var tp = d.today.pnl || 0;
+      var tpEl = $("lv-today-pnl");
+      tpEl.textContent = fmtP(tp);
+      setColor(tpEl, tp);
+      $("lv-today-unit").textContent = tp >= 0 ? "USDT" : "USDT";
 
-      // Position
-      const ps = document.getElementById("ld-position-section");
-      const pc = document.getElementById("ld-position");
-      if (d.has_position && d.position) {
+      $("lv-trades").textContent = (d.today.trades || 0) + " \u2009/\u2009 " + (d.today.tp_hit || 0);
+
+      /* ── Market badges ── */
+      var btcEl = $("lv-btc-badge");
+      if (d.btc_regime) {
+        btcEl.style.display = "inline-flex";
+        btcEl.textContent = d.btc_regime;
+        btcEl.className = "lv-badge";
+        var r = d.btc_regime.toUpperCase();
+        if (r === "TREND" || r === "BULL") btcEl.classList.add("lv-badge-pos");
+        else if (r === "RANGING") btcEl.classList.add("lv-badge-mid");
+        else btcEl.classList.add("lv-badge-neg");
+      } else { btcEl.style.display = "none"; }
+
+      $("lv-cool-badge").style.display = d.cooldown_active ? "inline-flex" : "none";
+
+      var hbBadge = $("lv-hb-badge");
+      hbBadge.style.display = (d.heartbeat_ok === false && d.heartbeat_age_seconds != null) ? "inline-flex" : "none";
+
+      /* ── Position ── */
+      var ps = $("lv-pos-section");
+      var pc = $("lv-pos-card");
+      var ph = $("lv-pos-side");
+
+      if (d.position_details) {
         ps.style.display = "block";
-        const p = d.position;
+        var pd = d.position_details;
+        var isLong = pd.side === "Buy" || pd.side === "Long";
+        ph.textContent = pd.symbol + " " + (isLong ? "LONG" : "SHORT");
+        ph.className = "lv-head-side " + (isLong ? "is-pos" : "is-neg");
+
         pc.innerHTML = [
-          "<b>" + p.symbol + "</b> " + p.direction + " @ $" + (p.entry || "?") + "",
-          d.btc_regime ? "BTC: " + d.btc_regime : "",
-          d.cooldown_active ? "<span class='live-warn'>Cooldown active</span>" : "",
-        ].filter(Boolean).join(" &nbsp;·&nbsp; ");
+          '<div class="lv-pos-grid">',
+          '<div class="lv-pos-cell"><span class="lv-pos-cell-label">Entry</span><span class="lv-pos-cell-val">$' + fmtN(pd.entry_price) + '</span></div>',
+          '<div class="lv-pos-cell"><span class="lv-pos-cell-label">Mark</span><span class="lv-pos-cell-val">$' + fmtN(pd.mark_price) + '</span></div>',
+          '<div class="lv-pos-cell"><span class="lv-pos-cell-label">Unreal. PnL</span><span class="lv-pos-cell-val ' + (pd.unrealized_pnl >= 0 ? "is-pos" : "is-neg") + '">' + fmtP(pd.unrealized_pnl) + '</span></div>',
+          '<div class="lv-pos-cell"><span class="lv-pos-cell-label">Size</span><span class="lv-pos-cell-val">' + fmtN(pd.size) + '</span></div>',
+          '<div class="lv-pos-cell"><span class="lv-pos-cell-label">Leverage</span><span class="lv-pos-cell-val">' + pd.leverage + 'x</span></div>',
+          '<div class="lv-pos-cell"><span class="lv-pos-cell-label">Liq.</span><span class="lv-pos-cell-val" style="color:var(--red)">' + (pd.liq_price ? "$" + fmtN(pd.liq_price) : "—") + '</span></div>',
+          '</div>'
+        ].join("");
+
+        var pm = d.pm_state;
+        if (pm && pm.last_grid_price) {
+          pc.innerHTML += '<div class="lv-pos-grid-info">Grid tier <b>$' + fmtN(pm.last_grid_price) + '</b> \u00b7 placed ' + agoStr(pm.grid_placed_at) + ' ago</div>';
+        } else if (d.position && d.position.entry) {
+          pc.innerHTML += '<div class="lv-pos-grid-info">Entry from order log: $' + fmtN(d.position.entry) + '</div>';
+        }
+      } else if (d.has_position && d.position) {
+        ps.style.display = "block";
+        var p = d.position;
+        var isL = p.direction === "Buy" || p.direction === "Long";
+        ph.textContent = (p.symbol || "?") + " " + (isL ? "LONG" : "SHORT");
+        ph.className = "lv-head-side " + (isL ? "is-pos" : "is-neg");
+        pc.innerHTML = '<div class="lv-pos-grid-info">Entry from log: $' + fmtN(p.entry) + '</div>';
       } else {
         ps.style.display = "none";
       }
 
-      // Ticks table
-      const tb = document.getElementById("ld-ticks").querySelector("tbody");
-      tb.innerHTML = "";
-      const allTicks = d.last_ticks || [];
-      const shown = allTicks.slice(-40).reverse();
-      for (const t of shown) {
-        const tr = document.createElement("tr");
-        let actClass = "";
-        if (t.action.includes("TRADE")) actClass = "live-trade";
-        else if (t.action.includes("STOP")) actClass = "live-stop";
-        else if (t.action.includes("COOLDOWN")) actClass = "live-cool";
-        else if (t.action.includes("ERROR")) actClass = "live-error";
-        tr.className = actClass;
-        const hasPos = t.action === "PM_RAN" || t.action === "PM_SKIPPED" || t.action === "PM_EARLY";
-        tr.innerHTML = [
-          "<td>" + t.time + "</td>",
-          "<td>" + (hasPos ? "Yes" : "No") + "</td>",
-          "<td>" + t.action + "</td>",
-          "<td>" + (t.details || "") + "</td>",
-        ].join("");
-        tb.appendChild(tr);
-      }
+      /* ── Today stats grid ── */
+      var t = d.today || {};
+      var stats = [
+        { label: "Ticks",     val: t.tick_count || 0,   cls: "" },
+        { label: "Trades",    val: t.trades || 0,       cls: "" },
+        { label: "TP Hit",    val: t.tp_hit || 0,       cls: "is-pos" },
+        { label: "Stops",     val: t.cycle_stops || 0,  cls: (t.cycle_stops || 0) > 0 ? "is-neg" : "" },
+        { label: "PnL",       val: fmtP(t.pnl),         cls: (t.pnl || 0) >= 0 ? "is-pos" : "is-neg" },
+        { label: "TP Rate",   val: ((t.trades || 0) > 0 ? Math.round((t.tp_hit || 0) / t.trades * 100) : 0) + "%", cls: "" }
+      ];
+      $("lv-today-grid").innerHTML = stats.map(function(s) {
+        return '<div class="lv-stat-block"><span class="lv-stat-label">' + s.label + '</span><span class="lv-stat-val ' + s.cls + '">' + s.val + '</span></div>';
+      }).join("");
 
-      // Today card
-      document.getElementById("ld-today").innerHTML = [
-        "Ticks: <b>" + (d.today.tick_count || 0) + "</b>",
-        "Trades placed: <b>" + (d.today.trades || 0) + "</b>",
-        "TP hit: <b>" + (d.today.tp_hit || 0) + "</b>",
-        "Cycle stops: <b style='color:" + ((d.today.cycle_stops || 0) > 0 ? "var(--red)" : "inherit") + "'>" + (d.today.cycle_stops || 0) + "</b>",
-        "PnL: <b style='color:" + ((d.today.pnl || 0) >= 0 ? "var(--green)" : "var(--red)") + "'>$" + (d.today.pnl || 0).toFixed(4) + "</b>",
-      ].join(" &nbsp;·&nbsp; ");
+      /* ── Feed ── */
+      var feed = $("lv-feed");
+      feed.innerHTML = "";
+      var all = d.last_ticks || [];
+      $("lv-feed-count").textContent = all.length + " ticks";
+      for (var i = all.length - 1; i >= 0; i--) {
+        var tk = all[i];
+        var item = document.createElement("div");
+        item.className = "lv-feed-item";
+        var cls = "";
+        if (tk.action.indexOf("TRADE") >= 0) cls = "feed-tr";
+        else if (tk.action.indexOf("TP") >= 0) cls = "feed-tp";
+        else if (tk.action.indexOf("STOP") >= 0 || tk.action.indexOf("ERROR") >= 0) cls = "feed-er";
+        else if (tk.action.indexOf("COOLDOWN") >= 0) cls = "feed-co";
+        else if (tk.action.indexOf("SKIP") >= 0) cls = "feed-sk";
+        if (cls) item.classList.add(cls);
+
+        item.innerHTML = [
+          '<span class="feed-time">' + (tk.time || "") + '</span>',
+          '<span class="feed-act">' + (tk.action || "") + '</span>',
+          '<span class="feed-det">' + (tk.details || "") + '</span>'
+        ].join("");
+        feed.appendChild(item);
+      }
+      if (all.length === 0) {
+        feed.innerHTML = '<div class="feed-empty">No ticks yet</div>';
+      }
     }
 
-    fetchStatus();
-    setInterval(fetchStatus, 10000);
+    /* ── Control bar actions ─────────────────────────────── */
+    function updateToggleBtn() {
+      var btn = $("ctrl-toggle");
+      btn.classList.remove("start", "stop");
+      btn.classList.add(_looperRunning ? "stop" : "start");
+      btn.textContent = _looperRunning ? "Stop" : "Start";
+      btn.disabled = false;
+    }
+
+    async function toggleLooper() {
+      if (_fetchingCtrl) return;
+      _fetchingCtrl = true;
+      var btn = $("ctrl-toggle");
+      btn.disabled = true;
+      btn.textContent = "...";
+      try {
+        if (_looperRunning) {
+          await fetch("/api/looper/stop",  { method: "POST" });
+        } else {
+          await fetch("/api/looper/start", { method: "POST" });
+        }
+      } catch (_) {}
+      await new Promise(function(r) { setTimeout(r, 1200); });
+      await fetchAll();
+      _fetchingCtrl = false;
+    }
+
+    async function runOnce() {
+      if (_fetchingOnce) return;
+      _fetchingOnce = true;
+      var btn = $("ctrl-once");
+      btn.disabled = true;
+      btn.classList.add("spin");
+      try {
+        await fetch("/api/pipeline/once", { method: "POST" });
+      } catch (_) {}
+      await new Promise(function(r) { setTimeout(r, 800); });
+      await fetchAll();
+      btn.disabled = false;
+      btn.classList.remove("spin");
+      _fetchingOnce = false;
+    }
+
+    /* ── Pulse animation for running state ──────────────── */
+    setInterval(function() {
+      var dot = $("ctrl-dot");
+      if (_looperRunning) {
+        dot.classList.remove("pulse-off");
+        dot.classList.add("pulse-on");
+      } else {
+        dot.classList.remove("pulse-on");
+        dot.classList.add("pulse-off");
+      }
+    }, 2000);
+
+    /* ── Boot ────────────────────────────────────────────── */
+    fetchAll();
+    setInterval(fetchAll, 10000);
   </script>
 </body>
 </html>
