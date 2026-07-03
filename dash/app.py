@@ -277,22 +277,20 @@ def compute_stats(wallet_balance=None, from_ms=None):
     # Always load all trades for the equity curve baseline,
     # but filter for stats if from_ms is set.
     all_trades = query("SELECT * FROM trades ORDER BY updated_ms ASC")
-    if not all_trades:
-        return {"error": "No trades in database."}
 
-    # Oldest trade timestamp (absolute DB start — never changes)
-    db_start_ms = all_trades[0]["updated_ms"]
+    # Determine starting timestamp for the "active" period
+    db_start_ms = all_trades[0]["updated_ms"] if all_trades else None
 
     # Filtered trades for stats
-    if from_ms and from_ms > db_start_ms:
+    if db_start_ms is not None and from_ms and from_ms > db_start_ms:
         trades = [t for t in all_trades if t["updated_ms"] >= from_ms]
         filter_start_ms = from_ms
     else:
         trades = all_trades
-        filter_start_ms = db_start_ms
+        filter_start_ms = db_start_ms or 0
 
-    if not trades:
-        return {"error": "No trades in selected date range."}
+    # Empty states: never return {"error"} — always render the page with zeros
+    empty_range = len(trades) == 0
 
     total  = len(trades)
     wins   = [t for t in trades if t["closed_pnl"] > 0]
@@ -388,8 +386,11 @@ def compute_stats(wallet_balance=None, from_ms=None):
     except Exception:
         pass
 
-    history_from_str = datetime.fromtimestamp(
-        filter_start_ms / 1000, tz=timezone.utc).strftime("%b %d, %Y")
+    if filter_start_ms > 0:
+        history_from_str = datetime.fromtimestamp(
+            filter_start_ms / 1000, tz=timezone.utc).strftime("%b %d, %Y")
+    else:
+        history_from_str = "—"
 
     return {
         "total_trades":     total,
@@ -417,6 +418,7 @@ def compute_stats(wallet_balance=None, from_ms=None):
         "db_start_ms":      db_start_ms,
         "last_updated":     datetime.now(timezone.utc).strftime("%H:%M UTC"),
         "equity_curve":     equity,
+        "empty_range":      empty_range,
     }
 
 

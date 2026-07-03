@@ -8,13 +8,15 @@ A lightweight Flask performance dashboard for the BTB-G trading bot. It reads cl
 
 ```
 dash/
-├── app.py          ← Flask server: API routes + stats computation
+├── app.py          ← Flask server: API routes + stats computation + looper controller
 ├── db.py           ← SQLite helpers: schema, insert, fetch, summary
 ├── pnl.py          ← CLI: manual incremental PnL update
-└── static/
-    ├── index.html  ← Single-page dashboard UI
-    ├── main.js     ← Chart rendering, data binding, UI interactions
-    └── style.css   ← Styles (Inter + JetBrains Mono)
+├── static/
+│   ├── index.html  ← Single-page dashboard UI
+│   ├── live.html   ← Dedicated live monitoring page (bot status, position, ticks)
+│   ├── main.js     ← Chart rendering, data binding, UI interactions, control strip
+│   └── style.css   ← Styles (Inter + JetBrains Mono)
+└── Dash_README.md  ← This file
 ```
 
 ---
@@ -46,15 +48,20 @@ All trade data lives in `logs/pnl.db` (path resolved via `paths.PNL_DB`). The sc
 
 ### Server (`app.py`)
 
-Runs Flask on `0.0.0.0:5000`. Two API endpoints:
+Runs Flask on `0.0.0.0:5000`. API endpoints:
 
 | Endpoint | Method | Description |
 |---|---|---|
 | `/` | GET | Serves `static/index.html` |
+| `/live` | GET | Serves `static/live.html` (monitoring page) |
 | `/api/stats` | GET | Returns computed stats JSON (optional `?from_ms=<unix_ms>`) |
 | `/api/refresh` | POST | Fetches new trades from Bybit, then returns updated stats |
+| `/api/bot/status` | GET | Returns looper state: running, pid, last_tick, position, today stats |
+| `/api/looper/start` | POST | Starts the looper in a background daemon thread |
+| `/api/looper/stop` | POST | Signals the looper to stop gracefully |
+| `/api/pipeline/once` | POST | Runs one pipeline tick inline (entry → order) |
 
-`compute_stats` always loads the full trade history for the equity curve, but applies the `from_ms` filter to all headline stats (total PnL, win rate, streaks, etc.) so the date picker narrows the stat window without losing curve context.
+`compute_stats` always loads the full trade history for the equity curve, but applies the `from_ms` filter to all headline stats (total PnL, win rate, streaks, etc.) so the date picker narrows the stat window without losing curve context. When the filter excludes all trades, it returns a full data structure with zeros and `empty_range: true` instead of an error — the page stays interactive with a reset-date banner.
 
 **Stats returned:**
 
@@ -67,6 +74,16 @@ Runs Flask on `0.0.0.0:5000`. Two API endpoints:
 - `equity_curve` — `[{ts, pnl}]` array for the chart
 - `projection` — `[{ts, balance}]` compounding curve to target
 - `days_to_10x`, `target_date` — default 10× projection
+- `empty_range` — `true` when the date filter excludes all trades
+
+### Looper controller
+
+The dashboard can manage the bot's looper directly from the browser:
+
+- **LooperController** (`dash/app.py`) — a background daemon thread that runs `looper.run()`
+- **Status polling** — `/api/bot/status` is polled every 10 seconds by the frontend
+- **Safe shutdown** — the looper checks a `stop_event` flag every tick; sleep is interruptible
+- **Pipeline once** — runs the full entry pipeline (screener → selector → order) without starting the looper
 
 ### Frontend (`static/`)
 
@@ -77,13 +94,23 @@ Single-page app — no build step, no framework. Loaded scripts:
 - **Hammer.js 2.0.8** — touch gesture support
 - **chartjs-plugin-zoom 2.0.1** — pinch/scroll/drag zoom
 
-**UI sections:**
+**UI sections (index.html):**
 
-1. **Hero** — live wallet balance (with 24h % growth) and total PnL (with % growth since start). Includes an inline date picker (✎) to shift the history start date.
-2. **Chart** — toggles between **History** (equity curve) and **Projection** (compounding forecast). Projection mode shows a customisable target balance (default 10×) with days and estimated date. The chart supports pinch, scroll, and drag.
-3. **Trade Stats** — win rate, profit factor, current streak, trade count.
-4. **Avg Trade** — average win vs average loss in USDT with a visual ratio bar.
-5. **Direction** — Long vs Short PnL bars with trade counts.
+1. **Control strip** — top bar with status dot (green/grey), looper status text, and Start/Stop button. Click the strip to open `/live`.
+2. **Hero** — live wallet balance (with 24h % growth) and total PnL (with % growth since start). Includes an inline date picker (✎) to shift the history start date.
+3. **Chart** — toggles between **History** (equity curve) and **Projection** (compounding forecast). Projection mode shows a customisable target balance (default 10×) with days and estimated date. The chart supports pinch, scroll, and drag.
+4. **Trade Stats** — win rate, profit factor, current streak, trade count.
+5. **Avg Trade** — average win vs average loss in USDT with a visual ratio bar.
+6. **Direction** — Long vs Short PnL bars with trade counts.
+
+**Live page (live.html):**
+
+A dedicated monitoring page at `/live` with:
+- Bot status (running / stopped), last tick time, uptime
+- Current position: symbol, side, entry, PnL, grid tiers
+- Recent tick log (last 20 entries)
+- Today's cycle stats: trades, wins, PnL
+- Auto-refresh every 10 seconds
 
 ### Manual updater (`pnl.py`)
 
@@ -121,7 +148,7 @@ Always launch from the **project root** so imports resolve correctly:
 python3 dash/app.py
 ```
 
-Open `http://localhost:5000` in your browser.
+Open `http://localhost:5000` in your browser. The bot control strip is visible at the top of the dashboard — use it to start/stop the looper or run a single pipeline tick.
 
 > The server binds to `0.0.0.0:5000`. On a remote VPS, use SSH port-forwarding (`ssh -L 5000:localhost:5000 user@host`) rather than exposing the port publicly — the dashboard has no authentication.
 
@@ -139,13 +166,15 @@ Open `http://localhost:5000` in your browser.
 
 The PnL hero block has an inline ✎ button that opens a date picker. Selecting a date sets `from_ms` for all subsequent `/api/stats` and `/api/refresh` calls, narrowing all stats to that window. The equity curve always starts from the chosen date.
 
+If the date filter excludes all trades, a banner appears between the hero and chart sections: *"No trades in this date range — Reset date filter"*. The page stays fully interactive — the date editor and all sections remain visible, showing zeros. Click the link to clear the filter.
+
 Clearing the date (or picking a date before the oldest trade) resets to full history.
 
 ---
 
 ## Notes
 
-- The dashboard is **read-only** with respect to the bot — it never touches orders, positions, or bot state files.
+- The dashboard is **read-only** with respect to the bot — it never touches orders, positions, or bot state files except through the explicit start/stop/once control routes.
 - `closed_pnl` reflects Bybit's realised PnL, which includes fees. What you see is net.
 - Growth percentages (`growth_24h`, `growth_start`) require a live wallet balance from Bybit. If the balance fetch fails they are omitted.
 - The projection assumes the current `avg_daily_gain` compounds indefinitely — treat it as illustrative, not a forecast.

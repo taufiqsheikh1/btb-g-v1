@@ -439,6 +439,18 @@ function drawProjectionChart(ctx, zoomAvail) {
 function render(d, animate = true) {
   _data = d;
 
+  // Empty-range banner
+  const banner = document.getElementById("empty-banner");
+  if (d.empty_range) {
+    const hasTrades = d.db_start_ms != null;
+    banner.innerHTML = hasTrades
+      ? 'No trades in this date range. <a href="#" onclick="resetDate();return false">Reset date filter</a>'
+      : "No trade data yet — run the bot first.";
+    banner.style.display = "flex";
+  } else {
+    banner.style.display = "none";
+  }
+
   // Set default target on first load if not saved
   if (_targetBal == null && d.starting_balance != null)
     _targetBal = r4(d.starting_balance * 10);
@@ -560,15 +572,14 @@ function fetchStats(animate = true) {
   const url = "/api/stats" + (_fromMs ? `?from_ms=${_fromMs}` : "");
   fetch(url)
     .then(r => r.json())
-    .then(d => {
-      if (d.error) {
-        document.querySelector("main").innerHTML =
-          `<p style="color:#52525b;font-family:monospace;padding:40px 20px">${d.error}</p>`;
-        return;
-      }
-      render(d, animate);
-    })
+    .then(d => render(d, animate))
     .catch(err => console.error("Fetch error:", err));
+}
+
+function resetDate() {
+  _fromMs = null;
+  savePrefs();
+  fetchStats();
 }
 
 // ── Boot ──────────────────────────────────────────────────────────────────────

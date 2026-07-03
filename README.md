@@ -247,6 +247,14 @@ btb-g-v2/
 │   └── pnl.py            ← Fetch and display closed trade history
 │
 ├── dash/                 ← Web performance dashboard (Flask + Chart.js)
+│   ├── app.py            ← Flask server: stats + bot control (start/stop/once)
+│   ├── db.py             ← SQLite helpers
+│   ├── pnl.py            ← CLI incremental PnL fetcher
+│   └── static/
+│       ├── index.html    ← Dashboard UI with bot control strip
+│       ├── live.html     ← Live monitoring page
+│       ├── main.js       ← Chart rendering, control strip, data binding
+│       └── style.css     ← Styles
 │
 ├── logs/
 │   ├── screener_output.json   ← Screener → selector
@@ -789,7 +797,23 @@ The throttle (`core/throttle.py`) enforces a steady 8 req/s average with burst c
 python3 dash/app.py
 ```
 
-Opens at `http://localhost:5000`. Read-only — never touches positions or orders.
+Opens at `http://localhost:5000`. Read-only performance dashboard with equity charts, trade stats, and a compounding projection.
+
+### Features
+- **Bot control strip** at the top of the dashboard — status dot (green/grey), looper status, Start/Stop button, and a link to the live monitoring page
+- **Live monitoring** at `/live` — position status, recent ticks, today's cycle stats, auto-refresh every 10s
+- **API control** — start/stop the looper or run a single pipeline tick from the browser via POST endpoints
+- **Date filter** — inline date editor (✎) on the hero PnL block. If the filter excludes all trades, a banner appears with a reset link — the page stays interactive
+- **Equity chart** — toggle between history and projection mode. Pinch/scroll/drag zoom
+
+### Bot control endpoints
+
+| Endpoint | Method | Description |
+|---|---|---|
+| `/api/bot/status` | GET | Looper state, position, today stats |
+| `/api/looper/start` | POST | Start looper in background thread |
+| `/api/looper/stop` | POST | Signal looper to stop gracefully |
+| `/api/pipeline/once` | POST | Run one pipeline tick (screener → selector → order) |
 
 ---
 
