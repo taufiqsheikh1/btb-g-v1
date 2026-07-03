@@ -797,11 +797,11 @@ The throttle (`core/throttle.py`) enforces a steady 8 req/s average with burst c
 python3 dash/app.py
 ```
 
-Opens at `http://localhost:5000`. Read-only performance dashboard with equity charts, trade stats, and a compounding projection.
+Opens at `http://localhost:5000`. Read-only performance dashboard with equity charts, trade stats, and a compounding projection. Both pages are unscrollable single-screen apps — the viewport is locked and content fills the available height via flexbox.
 
 ### Features
 - **Bot control strip** at the top of the dashboard — status dot (green/grey), looper status, Start/Stop button, and a link to the live monitoring page
-- **Live monitoring** at `/live` — position status, recent ticks, today's cycle stats, auto-refresh every 10s
+- **Live monitoring** at `/live` — position status, recent ticks, today's cycle stats, auto-refresh every 10s. The activity feed now shows trade metrics (symbol, direction, entry, TP, leverage) on TRADE_PLACED events and skip causes (cooldown reason, screener/selector errors) on skipped ticks
 - **API control** — start/stop the looper or run a single pipeline tick from the browser via POST endpoints
 - **Date filter** — inline date editor (✎) on the hero PnL block. If the filter excludes all trades, a banner appears with a reset link — the page stays interactive
 - **Equity chart** — toggle between history and projection mode. Pinch/scroll/drag zoom

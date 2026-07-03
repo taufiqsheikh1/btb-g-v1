@@ -99,7 +99,7 @@ def _log_tick(has_position, action, details=""):
 def run_pipeline():
     """
     Full entry pipeline: screener → selector → order.
-    Returns a status string:
+    Returns a (status, details) tuple:
         TRADE_PLACED | SCREENER_EMPTY | SCREENER_ERROR |
         SELECTOR_SKIP | SELECTOR_ERROR |
         ORDER_FAILED | ORDER_ERROR
@@ -114,13 +114,13 @@ def run_pipeline():
         result = screener.run()
         if not result:
             print("  ⛔  Screener: no candidates. Skipping cycle.")
-            return "SCREENER_EMPTY"
+            return "SCREENER_EMPTY", ""
         coins = result
         print(f"  ✅  Screener done — {len(coins)} candidate(s).")
     except Exception as e:
         print(f"  ❌  Screener error: {e}")
         traceback.print_exc()
-        return "SCREENER_ERROR"
+        return "SCREENER_ERROR", str(e)
 
     # 2. Selector
     print("\n[2/3] 📐  Selector …")
@@ -128,13 +128,13 @@ def run_pipeline():
         decision = selector.run()
         if not decision:
             print("  ⛔  Selector: no trade (SKIP or gate failed). Waiting.")
-            return "SELECTOR_SKIP"
+            return "SELECTOR_SKIP", ""
         print(f"  ✅  Decision: {decision['symbol']} {decision['direction']} "
               f"| RoM {decision.get('rom_pct')}% | conf {decision.get('confidence')}/100")
     except Exception as e:
         print(f"  ❌  Selector error: {e}")
         traceback.print_exc()
-        return "SELECTOR_ERROR"
+        return "SELECTOR_ERROR", str(e)
 
     # 3. Order
     print("\n[3/3] 📤  Placing order …")
@@ -142,13 +142,18 @@ def run_pipeline():
         result = order.run(auto=True)
         if not result:
             print("  ⛔  Order not placed.")
-            return "ORDER_FAILED"
-        print(f"  ✅  Order placed — {result.get('symbol')} ID:{result.get('order_id')}")
-        return "TRADE_PLACED"
+            return "ORDER_FAILED", ""
+        symbol    = result.get("symbol", "")
+        direction = result.get("direction", "")
+        entry     = result.get("entry", "")
+        tp        = result.get("tp", "")
+        lev       = result.get("leverage", "")
+        print(f"  ✅  Order placed — {symbol} ID:{result.get('order_id')}")
+        return "TRADE_PLACED", f"{symbol} {direction} @{entry} TP@{tp} {lev}x"
     except Exception as e:
         print(f"  ❌  Order error: {e}")
         traceback.print_exc()
-        return "ORDER_ERROR"
+        return "ORDER_ERROR", str(e)
 
 
 # ── Main loop ─────────────────────────────────────────────────────────────────
@@ -231,8 +236,8 @@ def run(force_now=False, stop_event=None):
                     print(f"  🧊  {reason}")
                     _log_tick(False, "COOLDOWN", reason)
                 else:
-                    status = run_pipeline()
-                    _log_tick(False, status)
+                    status, details = run_pipeline()
+                    _log_tick(False, status, details)
 
         except KeyboardInterrupt:
             raise

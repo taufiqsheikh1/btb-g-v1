@@ -114,7 +114,6 @@
     var _fetchingOnce = false;
 
     function $(id) { return document.getElementById(id); }
-    var t0 = Date.now();
 
     /* ── Formatting ──────────────────────────────────────── */
     function setColor(el, val) {
@@ -210,7 +209,7 @@
       var tpEl = $("lv-today-pnl");
       tpEl.textContent = fmtP(tp);
       setColor(tpEl, tp);
-      $("lv-today-unit").textContent = tp >= 0 ? "USDT" : "USDT";
+      $("lv-today-unit").textContent = "USDT";
 
       $("lv-trades").textContent = (d.today.trades || 0) + " \u2009/\u2009 " + (d.today.tp_hit || 0);
 
@@ -290,10 +289,26 @@
       feed.innerHTML = "";
       var all = d.last_ticks || [];
       $("lv-feed-count").textContent = all.length + " ticks";
+
+      function parseTradeDetails(det) {
+        // "BTCUSDT Buy @50000 TP@52000 10x"
+        var m = {};
+        var parts = det.split(" ");
+        if (parts.length >= 1) m.symbol = parts[0];
+        if (parts.length >= 2) m.dir = parts[1];
+        for (var j = 2; j < parts.length; j++) {
+          if (parts[j].indexOf("@") === 0) m.entry = parts[j].slice(1);
+          else if (parts[j].indexOf("TP@") === 0) m.tp = parts[j].slice(3);
+          else if (parts[j].indexOf("x") === parts[j].length - 1) m.lev = parts[j];
+        }
+        return m;
+      }
+
       for (var i = all.length - 1; i >= 0; i--) {
         var tk = all[i];
         var item = document.createElement("div");
         item.className = "lv-feed-item";
+
         var cls = "";
         if (tk.action.indexOf("TRADE") >= 0) cls = "feed-tr";
         else if (tk.action.indexOf("TP") >= 0) cls = "feed-tp";
@@ -302,11 +317,25 @@
         else if (tk.action.indexOf("SKIP") >= 0) cls = "feed-sk";
         if (cls) item.classList.add(cls);
 
-        item.innerHTML = [
-          '<span class="feed-time">' + (tk.time || "") + '</span>',
-          '<span class="feed-act">' + (tk.action || "") + '</span>',
-          '<span class="feed-det">' + (tk.details || "") + '</span>'
-        ].join("");
+        var html = '<span class="feed-time">' + (tk.time || "") + '</span>';
+        html += '<span class="feed-act">' + (tk.action || "") + '</span>';
+
+        if (tk.action.indexOf("TRADE") >= 0 && tk.details) {
+          var tm = parseTradeDetails(tk.details);
+          html += '<span class="feed-trade-metrics">';
+          html += (tm.symbol ? '<b>' + tm.symbol + '</b>' : '');
+          html += (tm.dir ? ' <span class="' + (tm.dir === "Buy" ? "is-pos" : "is-neg") + '">' + tm.dir + '</span>' : '');
+          html += (tm.entry ? ' @' + tm.entry : '');
+          html += (tm.tp ? ' TP' + tm.tp : '');
+          html += (tm.lev ? ' ' + tm.lev : '');
+          html += '</span>';
+        } else if (tk.details) {
+          html += '<span class="feed-det">' + tk.details + '</span>';
+        } else {
+          html += '<span class="feed-det"></span>';
+        }
+
+        item.innerHTML = html;
         feed.appendChild(item);
       }
       if (all.length === 0) {

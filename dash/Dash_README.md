@@ -1,6 +1,6 @@
 # BTB-G · Dashboard
 
-A lightweight Flask performance dashboard for the BTB-G trading bot. It reads closed-trade history from a local SQLite database, fetches your live wallet balance from Bybit, and renders a single-page UI with equity charts, trade stats, and a compounding projection.
+A lightweight Flask performance dashboard for the BTB-G trading bot. It reads closed-trade history from a local SQLite database, fetches your live wallet balance from Bybit, and renders a single-page UI with equity charts, trade stats, and a compounding projection. Both pages are **unscrollable** — the viewport is locked at 100dvh and content is distributed via flexbox so everything fits on one screen without page scrolling. The live page uses internal scrolling for its activity feed.
 
 ---
 
@@ -114,7 +114,7 @@ A dedicated monitoring page at `/live` with a full set of live controls and metr
 - **Market context** — color-coded badges for BTC regime (TREND/green, RANGING/amber), active cooldown, stale heartbeat alerts
 - **Position card** — 6-stat grid when a position is open: entry price, mark price, unrealised PnL, size, leverage, liquidation price. Also shows grid tier level from PM state (last grid price + placement time)
 - **Today stats** — 6-block grid: ticks, trades, TP hits, cycle stops, PnL, TP rate
-- **Activity feed** — scrollable, color-coded (`live-feed-trade` green, `live-feed-error` red, etc.) recent tick log (last 20 actions)
+- **Activity feed** — scrollable, color-coded recent tick log (last 20 actions). Trade entries show parsed metrics (symbol, direction, entry price, TP, leverage). Skips show the cause (cooldown reason, screener/selector error). Errors include the exception message.
 - Auto-refresh and control-status fetch every 10 seconds; poll endpoint includes live exchange data (wallet balance, Bybit position details)
 
 ### Manual updater (`pnl.py`)

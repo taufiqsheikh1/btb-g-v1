@@ -100,7 +100,7 @@ def run_pipeline_once():
         return _err("looper is running — stop it first before running once")
     try:
         import looper as _looper_mod
-        status = _looper_mod.run_pipeline()
+        status, pipeline_details = _looper_mod.run_pipeline()
         decision = {}
         try:
             with open(DECISION) as f:
@@ -111,6 +111,7 @@ def run_pipeline_once():
             "ok": status in ("TRADE_PLACED", "SCREENER_EMPTY", "SELECTOR_SKIP",
                              "ORDER_FAILED"),
             "status": status,
+            "details": pipeline_details,
             "verdict": decision.get("verdict"),
             "symbol": decision.get("symbol"),
             "direction": decision.get("direction"),
