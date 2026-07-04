@@ -266,9 +266,9 @@ main {
 
 /* ── Chart section ────────────────────────────────────────────────────────── */
 .chart-section {
-  flex: 0 0 auto;
-  height: 48vh;
-  min-height: 200px;
+  flex: 1;
+  min-height: 0;
+  max-height: 55vh;
   display: flex;
   flex-direction: column;
   padding: 8px 16px 4px;
@@ -479,15 +479,17 @@ input[type="number"].micro-input { width: 64px; }
 
 /* ── Activity feed ────────────────────────────────────────────────────────── */
 .feed-section {
-  flex-shrink: 0;
+  flex: 1;
+  min-height: 0;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
 }
 .feed-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 6px 16px 4px;
+  padding: 5px 16px 3px;
   flex-shrink: 0;
 }
 .feed-title {
@@ -497,24 +499,7 @@ input[type="number"].micro-input { width: 64px; }
   letter-spacing: 0.08em;
   text-transform: uppercase;
   color: var(--muted);
-  cursor: pointer;
-  user-select: none;
 }
-.feed-title:hover { color: var(--text); }
-.feed-body.collapsed { display: none; }
-.feed-expand-hint {
-  display: none;
-  align-items: center;
-  justify-content: center;
-  padding: 6px 16px 8px;
-  font-family: var(--mono);
-  font-size: 9px;
-  color: var(--muted);
-  cursor: pointer;
-  user-select: none;
-  flex-shrink: 0;
-}
-.feed-expand-hint:hover { color: var(--text); }
 .feed-footer-right {
   font-family: var(--mono);
   font-size: 9px;
@@ -527,7 +512,8 @@ input[type="number"].micro-input { width: 64px; }
   border-radius: 6px;
   margin: 0 16px 8px;
   overflow: hidden;
-  max-height: 80px;
+  flex: 1;
+  min-height: 60px;
   overflow-y: auto;
 }
 .feed-body::-webkit-scrollbar { width: 3px; }

@@ -431,11 +431,6 @@ def compute_stats(wallet_balance=None, from_ms=None):
     # Starting balance
     starting_balance = wallet_curve[0]["balance"] if wallet_curve else None
 
-    # ── Avg daily PnL (respects date filter) ─────────────────────────────────
-    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-    days_active = max((now_ms - filter_start_ms) / (1000 * 86400), 1) if filter_start_ms > 0 else 1
-    avg_daily_pnl = round(trades_pnl / days_active, 4) if trades_pnl else 0.0
-
     # ── Cycle stats (from cycle_log.csv) ───────────────────────────────────────
     cycles_raw = _read_csv(CYCLE_LOG)
     today_key  = _today_key()
@@ -538,7 +533,6 @@ def compute_stats(wallet_balance=None, from_ms=None):
         "perp_upl":         live_perp_upl,
         "cum_realised_pnl": cum_realised_pnl,
         "hero_pnl":         trades_pnl,
-        "avg_daily_pnl":    avg_daily_pnl,
 
         "wallet_curve":     wallet_curve,
 

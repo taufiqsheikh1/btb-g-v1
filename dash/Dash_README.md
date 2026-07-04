@@ -98,23 +98,14 @@ Single-page app — no build step, no framework.
 
 **Scripts:** Chart.js 4.4.1, chartjs-adapter-date-fns 3, Hammer.js 2.0.8, chartjs-plugin-zoom 2.0.1.
 
-**Layout (100dvh, no page scroll):**
+**Layout (100dvh, no page scroll, responsive flex)**
 
-1. **Header bar** — BTB-G wordmark + status dot (green=running, grey=stopped, amber=cooldown) + BTC regime + tick count + Start/Stop button + Run Once button + Manual refresh
-2. **Hero strip** — 4-column block grid:
-   - Wallet Balance (with 24h % change)
-   - Real PnL (Bybit's `cumRealisedPnl`, canonical with funding fees included; drift indicator)
-   - Cycles today / all-time
-   - Avg Yield / Cycle (with Gridient involvement %)
-3. **Position banner** — conditional, shown when a position is open. Shows side badge (LONG/SHORT), entry price, mark price, unrealized PnL, leverage, liquidation price
-4. **Chart** — History / Projection toggle with editable target balance. History shows wallet-equity curve (back-calculated from live wallet). Projection compounds current balance forward at avg daily growth rate. Supports pinch, scroll, and drag zoom with crosshair.
-5. **Yield bar** — 5-block production grid:
-   - Cycles completed (with TP hit count)
-   - Total Yield (cumulative cycle PnL)
-   - Gridient (count + % of cycles aided)
-   - Stops (red if >0, green ✓ none if 0, with last-stop date)
-   - Drift (gap between cumulative PnL from trades and Bybit's canonical PnL — shows funding fee impact)
-6. **Activity feed** — scrollable, color-coded tick log (last 20 actions). Green for TRADE/TP, red for ERROR/STOP, amber for COOLDOWN, grey for SKIP. Trade entries show symbol, direction, entry, TP, leverage.
+1. **Header bar** — BTB-G wordmark + status dot + BTC regime + tick count + Start/Stop + Refresh (↑)
+2. **Hero strip** — 3-column: Wallet Balance, Real PnL (with ✎ date filter + reset), Avg/Day (% daily growth)
+3. **Position banner** — conditional, shows when a position is open
+4. **Chart** — History/Projection toggle with editable target. Chart respects date filter — only shows data from the selected start date. Responsive height with zoom/pan/crosshair
+5. **Yield bar** — 3-column: Gridient (% cycles using DCA), Stops (green ✓ if 0, red count + last date if >0), Cycles (total + TP hits)
+6. **Activity feed** — scrollable, color-coded tick log; absorbs remaining viewport space
 
 Auto-refresh: stats every 60s, bot status + position every 10s.
 

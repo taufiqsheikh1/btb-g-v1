@@ -6,29 +6,24 @@ let _data           = null;
 let _chartMode      = "history";
 let _targetBal      = null;
 let _fromMs         = null;
-let _feedCollapsed  = false;
 let _looperRunning  = false;
 let _fetchingCtrl   = false;
 
 const LS_TARGET   = "btbg_target_balance";
 const LS_FROM_MS  = "btbg_from_ms";
-const LS_FEED     = "btbg_feed_collapsed";
 
 function savePrefs() {
   try {
     if (_targetBal != null) localStorage.setItem(LS_TARGET, String(_targetBal));
     if (_fromMs    != null) localStorage.setItem(LS_FROM_MS, String(_fromMs));
-    localStorage.setItem(LS_FEED, _feedCollapsed ? "1" : "0");
   } catch(e) {}
 }
 function loadPrefs() {
   try {
     const t = localStorage.getItem(LS_TARGET);
     const f = localStorage.getItem(LS_FROM_MS);
-    const c = localStorage.getItem(LS_FEED);
     if (t) _targetBal = parseFloat(t);
     if (f) _fromMs    = parseInt(f, 10);
-    if (c) _feedCollapsed = (c === "1");
   } catch(e) {}
 }
 
@@ -394,8 +389,8 @@ function render(d, animate) {
     d.trades_total != null ? d.trades_total + " trades" : "";
 
   const avgEl = document.getElementById("hero-avg-daily");
-  avgEl.textContent = fmtP(d.avg_daily_pnl, 4);
-  setColor(avgEl, d.avg_daily_pnl);
+  avgEl.textContent = fmtPct(d.avg_daily_gain);
+  setColor(avgEl, d.avg_daily_gain);
   document.getElementById("hero-avg-sub").textContent = "/ day";
 
   const g24El = document.getElementById("hero-24h");
@@ -642,28 +637,6 @@ function resetDate() {
   fetchRefresh(false, true);
 }
 
-// ── Feed toggle ────────────────────────────────────────────────────────────
-function toggleFeed() {
-  _feedCollapsed = !_feedCollapsed;
-  applyFeedState();
-  savePrefs();
-}
-
-function applyFeedState() {
-  const feed  = document.getElementById("feed-body");
-  const hint  = document.getElementById("feed-expand-hint");
-  const arrow = document.getElementById("feed-arrow");
-  if (_feedCollapsed) {
-    feed.style.display = "none";
-    hint.style.display = "flex";
-    if (arrow) arrow.textContent = "▸";
-  } else {
-    feed.style.display = "";
-    hint.style.display = "none";
-    if (arrow) arrow.textContent = "▾";
-  }
-}
-
 // ── Boot ────────────────────────────────────────────────────────────────────
 loadPrefs();
 
@@ -671,7 +644,6 @@ loadPrefs();
   document.getElementById(id).style.display = "none";
 });
 
-applyFeedState();
 fetchRefresh(true, true);
 fetchControlStatus();
 
