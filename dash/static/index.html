@@ -18,7 +18,7 @@
       <span class="hd-status" id="hd-status">—</span>
       <span class="hd-info" id="hd-info">—</span>
       <button class="ctrl-btn ctrl-btn-start" id="ctrl-toggle" onclick="toggleLooper()">Start</button>
-      <button class="ctrl-btn-once" id="ctrl-once" onclick="runOnce()" title="Run pipeline once">&#x21bb;</button>
+      <button class="refresh-btn" id="refresh-btn" onclick="doRefresh()" title="Fetch latest trades from Bybit">↑</button>
     </div>
   </header>
 
@@ -139,16 +139,6 @@
     <section class="yield-bar">
       <div class="yield-grid">
         <div class="yield-block">
-          <span class="yield-label">Cycles</span>
-          <span class="yield-val" id="yb-cycles">—</span>
-          <span class="yield-sub" id="yb-cycles-sub"></span>
-        </div>
-        <div class="yield-block">
-          <span class="yield-label">Yield</span>
-          <span class="yield-val" id="yb-yield">—</span>
-          <span class="yield-sub" id="yb-yield-sub"></span>
-        </div>
-        <div class="yield-block">
           <span class="yield-label">Gridient</span>
           <span class="yield-val" id="yb-gridient">—</span>
           <span class="yield-sub" id="yb-gridient-sub"></span>
@@ -157,6 +147,11 @@
           <span class="yield-label">Stops</span>
           <span class="yield-val" id="yb-stops">—</span>
           <span class="yield-sub" id="yb-stops-sub"></span>
+        </div>
+        <div class="yield-block">
+          <span class="yield-label">Drift</span>
+          <span class="yield-val" id="yb-drift">—</span>
+          <span class="yield-sub" id="yb-drift-sub"></span>
         </div>
       </div>
     </section>

@@ -9,7 +9,6 @@ let _fromMs         = null;
 let _feedCollapsed  = false;
 let _looperRunning  = false;
 let _fetchingCtrl   = false;
-let _fetchingOnce   = false;
 
 const LS_TARGET   = "btbg_target_balance";
 const LS_FROM_MS  = "btbg_from_ms";
@@ -395,15 +394,6 @@ function render(d, animate) {
     cumEl.textContent = "—";
   }
 
-  const driftEl = document.getElementById("hero-drift");
-  if (d.drift != null) {
-    driftEl.textContent = "drift " + fmtP(d.drift, 4);
-    driftEl.style.color = Math.abs(d.drift) > 0.01 ? "var(--amber)" : "";
-  } else {
-    driftEl.textContent = "";
-    driftEl.style.color = "";
-  }
-
   const cs = d.cycle_stats || {};
   document.getElementById("hero-cycles").textContent = cs.today_cycles || 0;
   document.getElementById("hero-cycles-total").textContent = (cs.total_cycles || 0) + " all-time";
@@ -432,14 +422,6 @@ function render(d, animate) {
   redrawChart();
 
   // Yield bar
-  document.getElementById("yb-cycles").textContent = cs.total_cycles || 0;
-  document.getElementById("yb-cycles-sub").textContent = (cs.tp_hit || 0) + " TP hit";
-
-  const yyEl = document.getElementById("yb-yield");
-  yyEl.textContent = fmtP(cs.total_yield, 4);
-  setColor(yyEl, cs.total_yield);
-  document.getElementById("yb-yield-sub").textContent = "total";
-
   document.getElementById("yb-gridient").textContent = (cs.gridient_cycles || 0);
   document.getElementById("yb-gridient-sub").textContent = (cs.gridient_pct || 0) + "%";
   setColor(document.getElementById("yb-gridient"), cs.gridient_pct, cs.gridient_pct > 30 ? "is-amb" : "");
@@ -455,6 +437,15 @@ function render(d, animate) {
     stopsEl.classList.add("is-pos");
     stopsSub.textContent = "✓ none";
   }
+
+  const driftYb = document.getElementById("yb-drift");
+  if (d.drift != null) {
+    driftYb.textContent = fmtP(d.drift, 4);
+    setColor(driftYb, d.drift, Math.abs(d.drift) > 0.01 ? "is-amb" : "is-pos");
+  } else {
+    driftYb.textContent = "—";
+  }
+  document.getElementById("yb-drift-sub").textContent = "funding gap";
 
   // Footer
   document.getElementById("footer-right").textContent = "Updated " + d.last_updated + " — " + (d.trades_total || 0) + " trades";
@@ -587,18 +578,10 @@ async function toggleLooper() {
   _fetchingCtrl = false;
 }
 
-async function runOnce() {
-  if (_fetchingOnce) return;
-  _fetchingOnce = true;
-  const btn = document.getElementById("ctrl-once");
-  btn.disabled = true;
+async function doRefresh() {
   try {
-    await fetch("/api/pipeline/once", { method: "POST" });
+    await fetchRefresh(false, true);
   } catch (_) {}
-  await new Promise(r => setTimeout(r, 800));
-  await fetchControlStatus();
-  btn.disabled = false;
-  _fetchingOnce = false;
 }
 
 // ── Fetch helpers ───────────────────────────────────────────────────────────
