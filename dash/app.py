@@ -413,33 +413,32 @@ def compute_stats(wallet_balance=None, from_ms=None):
 
     all_trades_pnl = sum(t.get("closed_pnl", 0) for t in all_trades)
 
-    # ── Wallet curve: back-calculate historic balances from live wallet ─────────
-    # Starting point = current wallet balance minus all trade PnL
-    # Each point = previous point + that trade's closedPnl
+    # ── Wallet curve: back-calculate balances from live wallet ──────────────
+    # The DB has the bot's full trade history.  The live wallet balance (from
+    # the WS stream) is the anchor.  Each point = starting_balance + cumulative
+    # trade PnL, where starting_balance = live_balance - total_trade_pnl.
     snapshots = fetch_snapshots(conn)
     wallet_curve = []
     if live_balance is not None and all_trades:
-        running = round(live_balance - all_trades_pnl, 4)
+        start_bal = round(live_balance - all_trades_pnl, 4)
+        running = start_bal
         for t in all_trades:
             running = round(running + t.get("closed_pnl", 0), 4)
             wallet_curve.append({"ts": t["updated_ms"], "balance": running})
-        # Append live balance as final point so chart reaches today
+        # Append live wallet as final anchor (for reaching today)
         wallet_curve.append({"ts": int(time.time() * 1000), "balance": live_balance})
-    elif all_trades:
-        # No wallet balance yet — fallback: cumulative PnL from zero
+    else:
         running = 0.0
         for t in all_trades:
-            running += t.get("closed_pnl", 0)
+            running = round(running + t.get("closed_pnl", 0), 4)
             wallet_curve.append({"ts": t["updated_ms"], "balance": running})
 
-    # Starting balance: first wallet snapshot, or first curve point, or fallback
+    # Starting balance: from curve, or first snapshot, or fallback
     starting_balance = None
-    if snapshots:
-        starting_balance = snapshots[0]["wallet_balance"]
-    elif wallet_curve:
+    if wallet_curve:
         starting_balance = wallet_curve[0]["balance"]
-    elif live_balance:
-        starting_balance = live_balance - all_trades_pnl
+    elif snapshots:
+        starting_balance = snapshots[0]["wallet_balance"]
 
     # Drift: gap between canonical cumRealisedPnl and trade-only pnl
     drift = round(cum_realised_pnl - all_trades_pnl, 4) if cum_realised_pnl else None

@@ -455,15 +455,6 @@ function render(d, animate) {
     stopsSub.textContent = "✓ none";
   }
 
-  const driftYb = document.getElementById("yb-drift");
-  if (d.drift != null) {
-    driftYb.textContent = fmtP(d.drift, 4);
-    setColor(driftYb, d.drift, Math.abs(d.drift) > 0.01 ? "is-amb" : "is-pos");
-  } else {
-    driftYb.textContent = "—";
-  }
-  document.getElementById("yb-drift-sub").textContent = "PnL gap";
-
   // Footer
   document.getElementById("footer-right").textContent = "Updated " + d.last_updated + " — " + (d.trades_total || 0) + " trades";
 
