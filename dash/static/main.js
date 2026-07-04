@@ -610,10 +610,13 @@ async function runOnce() {
 }
 
 // ── Fetch helpers ───────────────────────────────────────────────────────────
-async function fetchRefresh(animate) {
+async function fetchRefresh(animate, force) {
   try {
     let url = "/api/refresh";
-    if (_fromMs != null) url += "?from_ms=" + _fromMs;
+    const params = [];
+    if (_fromMs != null) params.push("from_ms=" + _fromMs);
+    if (force) params.push("force=1");
+    if (params.length) url += "?" + params.join("&");
     const r = await fetch(url, { method: "POST" });
     const d = await r.json();
     render(d, animate !== false);
@@ -668,13 +671,13 @@ function applyDate() {
   const min = _data?.db_start_ms ?? 0;
   _fromMs = Math.max(min, Math.min(ms, Date.now()));
   savePrefs();
-  fetchRefresh();
+  fetchRefresh(false, true);
 }
 
 function resetDate() {
   _fromMs = null;
   savePrefs();
-  fetchRefresh();
+  fetchRefresh(false, true);
 }
 
 // ── Feed toggle ────────────────────────────────────────────────────────────
@@ -707,8 +710,13 @@ loadPrefs();
 });
 
 applyFeedState();
-fetchRefresh(true);
+fetchRefresh(true, true);
 fetchControlStatus();
 
-setInterval(fetchRefresh, 30000);
+function watchPing() {
+  fetch("/api/watch/ping", { method: "POST" }).catch(() => {});
+}
+
+setInterval(watchPing,     30000);
+setInterval(fetchRefresh,  30000);
 setInterval(fetchControlStatus, 10000);

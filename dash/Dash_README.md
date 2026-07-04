@@ -156,9 +156,10 @@ Open `http://localhost:5000`. The header has Start/Stop and Run Once buttons.
 
 ## Refresh behaviour
 
-- **Auto-refresh** — every 30s the page calls `/api/refresh` (POST), which fetches new trades from Bybit (capped to ≤7 days), snapshots wallet balance, and returns fresh stats
-- **Background poll** — bot status + position + activity feed polled every 10s via `/api/bot/status`
-- **WebSocket** — `ws_client.py` maintains real-time wallet/position state via Bybit private stream, auto-reconnects on disconnect
+- **Page load** — calls `/api/refresh?force=1` (POST), fetches new trades from Bybit (capped to ≤7 days), snapshots wallet balance
+- **Auto-poll** — every 30s the page calls `/api/refresh` (POST). Chart updates with live wallet data from WebSocket. Trade fetch is on a 1-hour cooldown — Bybit closed-PnL API is only called once per hour (not every 30s), and not at all when dashboard is inactive
+- **Watch ping** — frontend pings `/api/watch/ping` every 30s. If no ping for 120s (tab closed), the backend watchdog stops the WebSocket connection to save bandwidth. Reopens on next ping
+- **Bot status** — position data + activity feed polled every 10s via `/api/bot/status`
 
 ## Notes
 

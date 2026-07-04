@@ -33,6 +33,32 @@ _here   = _os.path.dirname(_os.path.abspath(__file__))
 app     = Flask(__name__, static_folder=_os.path.join(_here, "static"), static_url_path="")
 DB_PATH = Path(PNL_DB)
 
+# ── Watch state tracking ───────────────────────────────────────────────────────
+
+_last_ping      = 0.0         # unix timestamp of last frontend /api/watch/ping
+_last_fetch_ts  = 0.0         # unix timestamp of last incremental Bybit trade fetch
+WATCH_TIMEOUT_S = 120         # stop WS if no ping for this many seconds
+FETCH_COOLDOWN_S = 3600       # skip trade fetch if done within this many seconds
+
+
+def _watchdog():
+    """Background thread: stop WS if frontend hasn't pinged in WATCH_TIMEOUT_S."""
+    while True:
+        time.sleep(30)
+        if time.time() - _last_ping > WATCH_TIMEOUT_S:
+            _ws.stop()
+
+
+_watchdog_thread = None
+
+
+def _start_watchdog():
+    global _watchdog_thread
+    if _watchdog_thread and _watchdog_thread.is_alive():
+        return
+    _watchdog_thread = threading.Thread(target=_watchdog, daemon=True, name="watchdog")
+    _watchdog_thread.start()
+
 
 # ── Live wallet balance (WS first, REST fallback) ──────────────────────────────
 
@@ -322,10 +348,13 @@ def _err(msg):
 
 # ── Incremental DB update ─────────────────────────────────────────────────────
 
-def run_incremental_fetch():
+def run_incremental_fetch(force=False):
+    global _last_fetch_ts
+    now_ms    = int(datetime.now(timezone.utc).timestamp() * 1000)
+    if not force and (time.time() - _last_fetch_ts) < FETCH_COOLDOWN_S:
+        return 0
     conn      = get_conn()
     latest_ms = latest_stored_ms(conn)
-    now_ms    = int(datetime.now(timezone.utc).timestamp() * 1000)
     seven_days_ms = 7 * 86400 * 1000
     if latest_ms:
         from_ms = max(latest_ms + 1, now_ms - seven_days_ms)
@@ -334,6 +363,8 @@ def run_incremental_fetch():
     total_new = 0
     for records, _ in fetch_range(_bybit_session, from_ms, now_ms):
         total_new += insert_records(conn, records)
+    if total_new > 0:
+        _last_fetch_ts = time.time()
     conn.close()
     return total_new
 
@@ -570,13 +601,22 @@ def stats():
 @app.route("/api/refresh", methods=["POST"])
 def refresh():
     from_ms_param = request.args.get("from_ms", type=int)
-    new_trades = run_incremental_fetch()
+    force = request.args.get("force", "0") == "1"
+    new_trades = run_incremental_fetch(force=force)
     balance    = fetch_wallet_balance()
     if balance and balance.get("total_wallet_balance", 0) > 0:
         _snapshot_wallet(balance)
     data       = compute_stats(wallet_balance=balance, from_ms=from_ms_param)
     data["new_trades_fetched"] = new_trades
     return jsonify(data)
+
+
+@app.route("/api/watch/ping", methods=["POST"])
+def watch_ping():
+    global _last_ping
+    _last_ping = time.time()
+    _ws.start()
+    return jsonify({"ok": True})
 
 
 # ── Control API ────────────────────────────────────────────────────────────────
@@ -630,5 +670,5 @@ def _snapshot_wallet(balance, cooldown_s=0):
 
 
 if __name__ == "__main__":
-    _ws.start()
+    _start_watchdog()
     app.run(host="0.0.0.0", port=5000, debug=False)
