@@ -2,7 +2,7 @@
 
 Autonomous multi-mode algo scalping bot for Bybit Linear Perpetual markets. Deterministic Python — zero AI calls during trading.
 
-- [Full strategy documentation →](docs/strategy.md)
+- [Full strategy documentation →](strategy.md)
 - [Dashboard guide →](dash/Dash_README.md)
 
 ---
@@ -50,16 +50,14 @@ btb-g-v1/
 │       ├── main.js       # Chart rendering, controls
 │       └── style.css     # Styles
 │
-├── docs/
-│   └── strategy.md       # Full trading strategy documentation
-│
-├── logs/                 # Runtime artifacts (see strategy.md)
-├── scripts/summary.py    # CLI monitoring report
-├── paths.py              # File path constants
-├── config.py             # Credentials (never commit)
-├── config.py.example     # Template
-├── looper.py             # Autonomous loop entry
-└── main.py               # Interactive CLI
+├── strategy.md            # Full trading strategy documentation
+├── logs/                  # Runtime artifacts (see strategy.md)
+├── scripts/summary.py     # CLI monitoring report
+├── paths.py               # File path constants
+├── config.py              # Credentials (never commit)
+├── config.py.example      # Template
+├── looper.py              # Autonomous loop entry
+└── main.py                # Interactive CLI
 ```
 
 ---
