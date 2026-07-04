@@ -31,8 +31,9 @@ The bot is designed for a **$100 account** with `ORDER_SIZE_PCT = 0.25`. This me
 This is intentionally tiny. Here's why it matters:
 
 - **Gridient rescue affordability.** Each DCA tier uses the **same fixed margin** as the initial entry (`order_size_usd`). On a $100 account with 0.25% sizing, that's $0.25 per tier. With `MAX_DCA_TIERS = 3`, the worst-case total deployed is $1.00 (initial entry + 3 DCA tiers). The `MAX_DCA_BUDGET_PCT = 15` sets a hard cap ($15) that the cumulative total must never exceed — the budget is not dynamically split across tiers; it is a safety ceiling that, at current sizing, is never close to being reached. As the account grows, both the per-tier margin and the budget cap scale with it.
-- **Cycle stop room.** With a 10% cycle stop (`CYCLE_STOP_PCT = 10.0`), the account can absorb a $10 adverse swing before the emergency exit fires. That's 40× the initial margin — a very wide buffer relative to the position size.
+- **Cycle stop room.** With a 5% cycle stop (`CYCLE_STOP_PCT = 5.0`), the account can absorb a $5 adverse swing before the emergency exit fires. That's 20× the initial margin — a wide buffer relative to the position size.
 - **Compounding stays intact.** Because each loss is so small in absolute terms, a bad cycle doesn't materially impair the account's ability to run the next cycle at the same capacity.
+- **Wallet scaling.** The bot adjusts automatically for smaller wallets — leverage is raised first to meet Bybit's $5.10 minimum notional, and margin is only increased as a last resort for wallets below ~$20. See [Notional minimum enforcement](#notional-minimum-510--two-step-enforcement) for a wallet-size comparison table.
 
 ### Why BTC is blacklisted
 
@@ -42,7 +43,7 @@ BTC's minimum order quantity on Bybit exceeds the notional value of a $0.25 marg
 
 ## Leverage: duration-tiered, return-targeted
 
-Leverage is not fixed. The selector classifies each trade into one of three duration tiers based on how far the safe TP is from entry (measured in ATR units), then solves leverage to hit that tier's ROM target on the anticipated move.
+Leverage is not fixed. The selector classifies each trade into one of three duration tiers based on how far the safe TP is from entry (measured in ATR units), then computes leverage to deliver at least that tier's ROM target on the anticipated move.
 
 ### Duration tiers
 
@@ -54,38 +55,67 @@ Leverage is not fixed. The selector classifies each trade into one of three dura
 
 The bot always prefers the shortest viable tier. The scalp tier is the default. A longer tier is only chosen if its **ROM-per-minute** (achieved ROM ÷ estimated duration) beats the shorter tier's by at least `TIER_UPGRADE_THRESHOLD` (default 1.5×). This means a swing trade must deliver 50% more return per minute than the scalp to displace it.
 
+The full leverage computation (inside `classify_duration_tier`) is:
+
 ```
-leverage = floor(tier_rom_target / (move_pct × 100))
-rom_per_min = achieved_rom / tier_est_minutes
+raw_lev  = tier_rom_target / (move_pct × 100)   // ① solve for ROM target
+min_lev  = ceil($5.10 / order_size_usd)          // ② floor: leverage to clear min notional
+lev      = max(raw_lev, min_lev)                 // ③ the higher of ① and ②
+lev      = min(lev, max_leverage)                // ④ clamp to symbol's max
+lev      = max(floor(lev), 1)                    // ⑤ floor to integer, minimum 1×
+achieved = round(move_pct × lev × 100, 2)        // ⑥ actual ROM delivered
+rom_per_min = achieved / tier_est_minutes
 ```
 
-**Example (scalp):** Safe TP is 0.9% from entry (1.0 ATR), scalp tier selected:
+Step ② is the notional floor — it guarantees `order_size_usd × lev ≥ $5.10`. Step ⑤ means that if the safe-TP move is so large that even 1× leverage exceeds the ROM target, leverage stays at 1× and the bot takes the market's bounty.
+
+**Example (scalp — ROM-driven leverage):** Safe TP is 0.9% from entry (1.0 ATR), $100 wallet:
 ```
-leverage = floor(25 / 0.9) = 27×   →   achieved ROM = 0.9 × 27 × 100 = 24.3%
+raw_lev = 25 / 0.9 = 27.8   →   min_lev = ceil(5.10/0.25) = 21
+lev = 27×                    →   achieved ROM = 0.9% × 27 × 100 = 24.3%
 rom_per_min = 24.3 / 15 = 1.62
 ```
+ROM target drives the leverage; min_lev (21) is lower and doesn't interfere.
 
-**Example (short):** Safe TP is 2.0% from entry (2.0 ATR), only short tier qualifies:
+**Example (short — notional floor inflates leverage):** Safe TP is 2.0% from entry (2.0 ATR):
 ```
-leverage = floor(35 / 2.0) = 17×   →   achieved ROM = 2.0 × 17 × 100 = 34%
-rom_per_min = 34 / 60 = 0.57
+raw_lev = 35 / 2.0 = 17.5   →   min_lev = ceil(5.10/0.25) = 21
+lev = 21×                    →   achieved ROM = 2.0% × 21 × 100 = 42%
+rom_per_min = 42 / 60 = 0.70
 ```
+Here the large move needs only 17× leverage to hit 35% ROM, but `min_lev` (21) is higher — leverage is raised to 21× to clear the $5.10 notional minimum, and achieved ROM jumps to 42% as a side effect.
 
-If no tier matches (move too small for even the scalp minimum, or achieved ROM below the tier's floor), the selector falls back to the global `ROM_TARGET_PCT` setting.
+If no tier matches (move too small for even the scalp minimum, or achieved ROM below the tier's `min_rom`), the selector falls back to the global `ROM_TARGET_PCT` setting.
 
-`TIER_UPGRADE_THRESHOLD` is configurable: raise it toward 2.0+ to stay in scalp mode more aggressively; lower it toward 1.2 to allow more swing entries when they offer meaningfully better time-adjusted returns.
+`TIER_UPGRADE_THRESHOLD` is configurable: raise toward 2.0+ to stay in scalp mode more aggressively; lower toward 1.2 to allow more swing entries when they offer meaningfully better time-adjusted returns.
 
 The chosen tier name, estimated duration, and ROM-per-minute are written to `decision.json` for every trade so you can audit which tier was selected and why.
 
-Leverage is always floored (never rounded up) and clamped to the symbol's max leverage. If the achieved ROM at max leverage is below the tier's `min_rom`, the trade is skipped. If the order value is below Bybit's $5.1 minimum notional, margin (not leverage) is raised just enough to clear it.
+### Notional minimum ($5.10) — two-step enforcement
+
+Bybit requires every order to have a notional value of at least $5.10. The bot enforces this in two stages:
+
+1. **Leverage first.** Step ② (above) raises leverage where needed. For a $100 wallet with $0.25 margin, `min_lev` is only 21× — most trades already exceed that from their ROM target, so this rarely activates.
+
+2. **Margin as last resort.** If even the symbol's max leverage can't get `order_size_usd × max_leverage ≥ $5.10`, the `resolve_margin_override` function raises margin just enough to clear it. This only happens for very small wallets:
+
+| Wallet | margin (0.25%) | Value at 100× | Clears $5.10? | Solution |
+|--------|---------------|--------------|-------------|----------|
+| $100 | $0.250 | $25.00 | ✅ | leverage (step ② ignored, 27× already clears it) |
+| $50  | $0.125 | $12.50 | ✅ | leverage (step ②: `min_lev=41`, bumps from 27× to 41×) |
+| $30  | $0.075 | $7.50  | ✅ | leverage (step ②: `min_lev=68`, bumps from 27× to 68×) |
+| $20  | $0.050 | $5.00  | ❌ | margin raised to $0.051 (0.255% of wallet) |
+| $10  | $0.025 | $2.50  | ❌ | margin raised to $0.051 (0.510% of wallet) |
+
+At $10 the override doubles the effective per-unit risk from 0.25% to 0.51% of wallet. The bot remains functional but drifts from the configured capital-per-trade target.
 
 ### Leverage and liquidation on cross margin
 
 The bot operates on **cross margin**. This is a deliberate choice:
 
-- The entire $100 wallet backs each position.
-- A $0.25 margin position at 29× leverage is only ~$7.25 notional. The coin would need to move nearly the entire account's worth against you before liquidation is possible — effectively impossible in normal market conditions.
-- Cross margin eliminates the per-position liquidation risk that isolated margin creates. The cycle stop guard is the real floor, not a liquidation price.
+- The entire wallet backs each position.
+- Margin per trade is a fraction of the wallet (≤0.25%). Even at max leverage, an individual unit's notional is tiny — $5–$25 for most wallets — making liquidation effectively impossible in normal market conditions.
+- Cross margin eliminates the per-position liquidation risk of isolated margin. The cycle stop guard is the real floor, not a liquidation price.
 
 **The risk on cross margin is not liquidation. It is accumulated unrealised loss while the position is held open.** If the coin moves sharply against the entry and the DCA grid fills, capital is tied up waiting for recovery. The cycle stop guard prevents this from becoming a permanent drain.
 
@@ -171,11 +201,11 @@ At the start of every PM cycle, the bot compares current wallet equity against `
 
 ```
 drop_pct = (cycle_start_balance - current_equity) / cycle_start_balance × 100
-if drop_pct >= CYCLE_STOP_PCT (10%):
+if drop_pct >= CYCLE_STOP_PCT (5%):
     cancel all orders → market close → log cycle
 ```
 
-`current_equity` includes unrealised PnL in real time (Bybit's `total_wallet_balance`). A 10% stop means the account can absorb a **$10 loss** before the emergency exit fires. At $0.25 initial margin and a $25 DCA budget, hitting this stop requires a severe, sustained adverse move with all DCA tiers filled and still going wrong.
+`current_equity` includes unrealised PnL in real time (Bybit's `total_wallet_balance`). A 5% stop means the account can absorb a **$5 loss** before the emergency exit fires. At $0.25 initial margin and $1.00 total deployed across 4 units, hitting this stop requires a severe, sustained adverse move with all DCA tiers filled and still going wrong.
 
 **This stop is the backstop against rare black-swan events, not a normal exit mechanism.** If it fires more than once every 20–30 cycles, entry quality needs to be fixed.
 
@@ -222,7 +252,7 @@ Set `COOLDOWN_CYCLES = 0` in config to disable this feature entirely.
 
 **When the trade goes wrong:** Price moves against the entry. No stop-loss fires on the individual position. Instead, Gridient takes over — the Position Manager deploys DCA limit orders at geometric ATR distances below (or above for shorts) the current market price, each with its own embedded TP, all scaled dynamically by reversal risk (v4: tightened structure break requires 3/4 closes for a signal). At low risk (healthy pullback), TPs are placed at full geometric distance for profit recovery. At high risk (trend breaking), TPs compress for fast exit. The grid averages down the cost basis, and because trending coins rarely go one way forever, the staggered TP ladder exits profitably layer by layer on the bounce.
 
-**Emergency exit:** At the start of every PM cycle, if wallet equity has dropped more than `CYCLE_STOP_PCT` (10%) below `cycle_start_balance`, the bot cancels all orders and closes at market price immediately.
+**Emergency exit:** At the start of every PM cycle, if wallet equity has dropped more than `CYCLE_STOP_PCT` (5%) below `cycle_start_balance`, the bot cancels all orders and closes at market price immediately.
 
 ---
 
@@ -365,8 +395,8 @@ BLACKLISTED_PAIRS = ["BTCUSDT"]
 SKIP_CHOPPY_REGIME = False # True = skip the cycle entirely in CHOPPY BTC regime
                             # instead of falling back to orderbook imbalance
 
-# Cycle stop-loss — 10% of account, not 5%
-CYCLE_STOP_PCT   = 10.0    # Exit everything if equity drops this % from cycle start
+# Cycle stop-loss
+CYCLE_STOP_PCT   = 5.0     # Exit everything if equity drops this % from cycle start
 
 # Gridient grid
 MAX_DCA_TIERS      = 3     # Max rescue tiers
@@ -570,11 +600,7 @@ Example: entry=1000, raw TP=1020, pullback=15%
   safe TP = 1020 - 3 = 1017
 ```
 
-**Duration tier selection + leverage:** After the safe TP is set, the selector classifies the trade into the shortest viable duration tier based on how many ATRs the safe-TP move covers, then solves leverage to hit that tier's ROM target. A longer tier only displaces a shorter one if its ROM-per-minute is at least `TIER_UPGRADE_THRESHOLD`× better. If no tier matches, the selector falls back to the global `ROM_TARGET_PCT`.
-
-```
-leverage = floor(tier_rom_target / (move_pct × 100))
-```
+**Duration tier selection + leverage:** After the safe TP is set, the selector classifies the trade into the shortest viable duration tier based on how many ATRs the safe-TP move covers, then computes leverage and checks the tier's `min_rom` floor. See [Leverage: duration-tiered, return-targeted](#leverage-duration-tiered-return-targeted) for the full computation (raw_lev, min_lev, clamping, floor) and examples. A longer tier only displaces a shorter one if its ROM-per-minute is at least `TIER_UPGRADE_THRESHOLD`× better. If no tier matches, the selector falls back to the global `ROM_TARGET_PCT`.
 
 **Profitability gate:**
 ```
