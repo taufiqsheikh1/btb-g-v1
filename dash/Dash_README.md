@@ -156,10 +156,9 @@ Open `http://localhost:5000`. The header has Start/Stop and Run Once buttons.
 
 ## Refresh behaviour
 
-- **Auto-load** — page load calls `/api/stats` (reads DB, optionally snapshots wallet)
-- **Manual refresh** — `/api/refresh` (POST), fetches new trades from Bybit, snapshots wallet, returns fresh stats
-- **Background poll** — stats updated every 60s, bot status + position every 10s
-- **WebSocket** — `ws_client.py` maintains real-time wallet/position state, auto-reconnects on disconnect
+- **Auto-refresh** — every 30s the page calls `/api/refresh` (POST), which fetches new trades from Bybit (capped to ≤7 days), snapshots wallet balance, and returns fresh stats
+- **Background poll** — bot status + position + activity feed polled every 10s via `/api/bot/status`
+- **WebSocket** — `ws_client.py` maintains real-time wallet/position state via Bybit private stream, auto-reconnects on disconnect
 
 ## Notes
 

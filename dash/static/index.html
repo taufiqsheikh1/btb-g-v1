@@ -19,7 +19,6 @@
       <span class="hd-info" id="hd-info">—</span>
       <button class="ctrl-btn ctrl-btn-start" id="ctrl-toggle" onclick="toggleLooper()">Start</button>
       <button class="ctrl-btn-once" id="ctrl-once" onclick="runOnce()" title="Run pipeline once">&#x21bb;</button>
-      <button class="refresh-btn" id="refresh-btn" onclick="doRefresh()">&#x21bb;</button>
     </div>
   </header>
 
@@ -33,7 +32,15 @@
         <span class="hero-cell-sub" id="hero-24h">—</span>
       </div>
       <div class="hero-cell">
-        <span class="hero-cell-label">Real PnL</span>
+        <span class="hero-cell-label">Real PnL
+          <button class="micro-btn date-btn" id="date-edit-btn" onclick="openDateEditor()" title="Date filter">✎</button>
+          <span class="date-tag" id="date-tag" style="display:none">· <span id="history-from-str">—</span> <a href="#" onclick="resetDate();return false" class="date-reset">reset</a></span>
+        </span>
+        <div class="micro-input-wrap" id="date-input-wrap" style="display:none">
+          <input class="micro-input date-input" id="date-input" type="date" />
+          <button class="micro-confirm-btn" onclick="applyDate()">✓</button>
+          <button class="micro-cancel-btn" onclick="closeDateEditor()">✕</button>
+        </div>
         <span class="hero-cell-val" id="hero-cum-pnl">—</span>
         <span class="hero-cell-sub" id="hero-drift">—</span>
       </div>
@@ -161,11 +168,14 @@
 
     <!-- ═══ Activity feed ════════════════════════════════════════════════════ -->
     <section class="feed-section">
-      <div class="feed-header">
-        <span class="feed-title">Activity</span>
+      <div class="feed-header" id="feed-header" onclick="toggleFeed()">
+        <span class="feed-title">Activity <span id="feed-arrow">▾</span></span>
         <span class="feed-footer-right" id="footer-right">—</span>
       </div>
       <div class="feed-body" id="feed-body"></div>
+      <div class="feed-expand-hint" id="feed-expand-hint" style="display:none" onclick="toggleFeed()">
+        Activity ▸
+      </div>
     </section>
 
     <div class="empty-banner" id="empty-banner" style="display:none"></div>

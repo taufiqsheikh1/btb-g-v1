@@ -1,21 +1,36 @@
 /* main.js — BTB-G dashboard v2 */
 
 // ── State ───────────────────────────────────────────────────────────────────
-let mainChart    = null;
-let _data        = null;
-let _chartMode   = "history";
-let _targetBal   = null;
-let _looperRunning = false;
-let _fetchingCtrl  = false;
-let _fetchingOnce  = false;
+let mainChart       = null;
+let _data           = null;
+let _chartMode      = "history";
+let _targetBal      = null;
+let _fromMs         = null;
+let _feedCollapsed  = false;
+let _looperRunning  = false;
+let _fetchingCtrl   = false;
+let _fetchingOnce   = false;
 
-const LS_TARGET = "btbg_target_balance";
+const LS_TARGET   = "btbg_target_balance";
+const LS_FROM_MS  = "btbg_from_ms";
+const LS_FEED     = "btbg_feed_collapsed";
 
 function savePrefs() {
-  try { if (_targetBal != null) localStorage.setItem(LS_TARGET, String(_targetBal)); } catch(e) {}
+  try {
+    if (_targetBal != null) localStorage.setItem(LS_TARGET, String(_targetBal));
+    if (_fromMs    != null) localStorage.setItem(LS_FROM_MS, String(_fromMs));
+    localStorage.setItem(LS_FEED, _feedCollapsed ? "1" : "0");
+  } catch(e) {}
 }
 function loadPrefs() {
-  try { const t = localStorage.getItem(LS_TARGET); if (t) _targetBal = parseFloat(t); } catch(e) {}
+  try {
+    const t = localStorage.getItem(LS_TARGET);
+    const f = localStorage.getItem(LS_FROM_MS);
+    const c = localStorage.getItem(LS_FEED);
+    if (t) _targetBal = parseFloat(t);
+    if (f) _fromMs    = parseInt(f, 10);
+    if (c) _feedCollapsed = (c === "1");
+  } catch(e) {}
 }
 
 // ── Plugin registration ─────────────────────────────────────────────────────
@@ -81,6 +96,8 @@ document.addEventListener("keydown", e => {
   if (e.key !== "Enter") return;
   if (document.getElementById("target-input-wrap")?.style.display !== "none")
     applyTarget();
+  if (document.getElementById("date-input-wrap")?.style.display !== "none")
+    applyDate();
 });
 
 // ── Projection helpers ─────────────────────────────────────────────────────
@@ -449,6 +466,15 @@ function render(d, animate) {
 
   // Footer
   document.getElementById("footer-right").textContent = "Updated " + d.last_updated + " — " + (d.trades_total || 0) + " trades";
+
+  // Date filter tag
+  const dateTag = document.getElementById("date-tag");
+  if (_fromMs && d.history_from) {
+    dateTag.style.display = "";
+    document.getElementById("history-from-str").textContent = d.history_from;
+  } else {
+    dateTag.style.display = "none";
+  }
 }
 
 // ── Activity feed (from bot status) ─────────────────────────────────────────
@@ -584,13 +610,15 @@ async function runOnce() {
 }
 
 // ── Fetch helpers ───────────────────────────────────────────────────────────
-async function fetchStats(animate) {
+async function fetchRefresh(animate) {
   try {
-    const r = await fetch("/api/stats");
+    let url = "/api/refresh";
+    if (_fromMs != null) url += "?from_ms=" + _fromMs;
+    const r = await fetch(url, { method: "POST" });
     const d = await r.json();
     render(d, animate !== false);
   } catch (e) {
-    console.error("Stats fetch error:", e);
+    console.error("Refresh fetch error:", e);
   }
 }
 
@@ -606,18 +634,69 @@ async function fetchControlStatus() {
   }
 }
 
-async function doRefresh() {
-  const btn = document.getElementById("refresh-btn");
-  btn.disabled = true;
-  try {
-    const r = await fetch("/api/refresh", { method: "POST" });
-    const d = await r.json();
-    render(d, false);
-    const n = d.new_trades_fetched ?? 0;
-  } catch (e) {
-    console.error("Refresh error:", e);
+// ── Date filter ────────────────────────────────────────────────────────────
+function msToDateVal(ms) {
+  const d = new Date(ms);
+  return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+}
+
+function openDateEditor() {
+  document.getElementById("date-edit-btn").style.display = "none";
+  document.getElementById("date-input-wrap").style.display = "flex";
+  const inp = document.getElementById("date-input");
+  if (_data && _data.db_start_ms) {
+    inp.min = msToDateVal(_data.db_start_ms);
+    inp.max = msToDateVal(Date.now());
   }
-  btn.disabled = false;
+  if (_fromMs) inp.value = msToDateVal(_fromMs);
+  else if (_data && _data.db_start_ms) inp.value = msToDateVal(_data.db_start_ms);
+  inp.focus();
+}
+
+function closeDateEditor() {
+  document.getElementById("date-input-wrap").style.display = "none";
+  document.getElementById("date-edit-btn").style.display = "";
+}
+
+function applyDate() {
+  const val = document.getElementById("date-input").value;
+  closeDateEditor();
+  if (!val) return;
+  const [y, m, d] = val.split("-").map(Number);
+  const ms = Date.UTC(y, m - 1, d);
+  if (isNaN(ms)) return;
+  const min = _data?.db_start_ms ?? 0;
+  _fromMs = Math.max(min, Math.min(ms, Date.now()));
+  savePrefs();
+  fetchRefresh();
+}
+
+function resetDate() {
+  _fromMs = null;
+  savePrefs();
+  fetchRefresh();
+}
+
+// ── Feed toggle ────────────────────────────────────────────────────────────
+function toggleFeed() {
+  _feedCollapsed = !_feedCollapsed;
+  applyFeedState();
+  savePrefs();
+}
+
+function applyFeedState() {
+  const feed  = document.getElementById("feed-body");
+  const hint  = document.getElementById("feed-expand-hint");
+  const arrow = document.getElementById("feed-arrow");
+  if (_feedCollapsed) {
+    feed.style.display = "none";
+    hint.style.display = "flex";
+    if (arrow) arrow.textContent = "▸";
+  } else {
+    feed.style.display = "";
+    hint.style.display = "none";
+    if (arrow) arrow.textContent = "▾";
+  }
 }
 
 // ── Boot ────────────────────────────────────────────────────────────────────
@@ -627,8 +706,9 @@ loadPrefs();
   document.getElementById(id).style.display = "none";
 });
 
-fetchStats(true);
+applyFeedState();
+fetchRefresh(true);
 fetchControlStatus();
 
-setInterval(fetchStats, 60000);
+setInterval(fetchRefresh, 30000);
 setInterval(fetchControlStatus, 10000);

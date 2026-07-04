@@ -325,11 +325,12 @@ def _err(msg):
 def run_incremental_fetch():
     conn      = get_conn()
     latest_ms = latest_stored_ms(conn)
-    if not latest_ms:
-        conn.close()
-        return 0
-    from_ms   = latest_ms + 1
     now_ms    = int(datetime.now(timezone.utc).timestamp() * 1000)
+    seven_days_ms = 7 * 86400 * 1000
+    if latest_ms:
+        from_ms = max(latest_ms + 1, now_ms - seven_days_ms)
+    else:
+        from_ms = now_ms - seven_days_ms
     total_new = 0
     for records, _ in fetch_range(_bybit_session, from_ms, now_ms):
         total_new += insert_records(conn, records)

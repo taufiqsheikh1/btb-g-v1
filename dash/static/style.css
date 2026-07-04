@@ -122,20 +122,31 @@ header {
 .ctrl-btn-once:hover:not(:disabled) { color: var(--text); border-color: var(--text); }
 .ctrl-btn-once:disabled { opacity: 0.3; }
 
-.refresh-btn {
-  background: none;
-  border: 1px solid var(--border);
-  color: var(--muted);
-  font-size: 14px;
-  width: 28px; height: 26px;
-  display: flex; align-items: center; justify-content: center;
-  cursor: pointer; border-radius: 4px;
-  flex-shrink: 0;
-  transition: color 0.15s, border-color 0.15s;
-  padding: 0;
+/* ── Date filter ─────────────────────────────────────────────────────────── */
+.date-btn {
+  font-size: 8px; padding: 1px 4px; margin-left: 3px;
+  vertical-align: middle;
 }
-.refresh-btn:hover    { color: var(--accent); border-color: var(--accent); }
-.refresh-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+.date-tag {
+  font-family: var(--mono);
+  font-size: 7px;
+  font-weight: 400;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  text-transform: none;
+}
+.date-reset {
+  color: var(--accent);
+  text-decoration: none;
+  font-size: 7px;
+}
+.date-reset:hover { text-decoration: underline; }
+.date-input {
+  width: 110px;
+}
+input[type="date"].date-input::-webkit-calendar-picker-indicator {
+  filter: invert(0.4); cursor: pointer;
+}
 
 /* ── Main ─────────────────────────────────────────────────────────────────── */
 main {
@@ -486,7 +497,24 @@ input[type="number"].micro-input { width: 64px; }
   letter-spacing: 0.08em;
   text-transform: uppercase;
   color: var(--muted);
+  cursor: pointer;
+  user-select: none;
 }
+.feed-title:hover { color: var(--text); }
+.feed-body.collapsed { display: none; }
+.feed-expand-hint {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 6px 16px 8px;
+  font-family: var(--mono);
+  font-size: 9px;
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+  flex-shrink: 0;
+}
+.feed-expand-hint:hover { color: var(--text); }
 .feed-footer-right {
   font-family: var(--mono);
   font-size: 9px;
