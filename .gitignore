@@ -13,3 +13,4 @@ __pycache__/
 **/__init__.py
 logs/
 .todo
+log.txt
