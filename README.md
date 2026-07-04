@@ -2,7 +2,7 @@
 
 BTB-G v4 is a fully autonomous cryptocurrency scalping bot for Bybit Linear Perpetual markets. All trading decisions — coin selection, direction, entry mode, entry, take-profit, Gridient management, and emergency exit — are made by deterministic Python logic with zero AI calls during trading.
 
-(v4 introduces three entry modes tried in priority order each tick — momentum continuation, pullback dip-buying, and range mean-reversion — along with breakout-weighted screener scoring and tightened reversal risk detection. The goal is 18+ cycles/day at near-100% cycle profitability via Gridient recovery.)
+(v4 introduces three entry modes tried in priority order each tick — momentum continuation, pullback dip-buying, and range mean-reversion — along with breakout-weighted screener scoring and tightened reversal risk detection. The goal is 18+ cycles/day with high cycle profitability via Gridient recovery.)
 
 ---
 
@@ -30,7 +30,7 @@ The bot is designed for a **$100 account** with `ORDER_SIZE_PCT = 0.25`. This me
 
 This is intentionally tiny. Here's why it matters:
 
-- **Gridient rescue affordability.** Each DCA tier uses the **same fixed margin** as the initial entry (`order_size_usd`). On a $100 account with 0.25% sizing, that's $0.25 per tier. With `MAX_DCA_TIERS = 3`, the worst-case total deployed is $1.00 (initial entry + 3 DCA tiers). The `MAX_DCA_BUDGET_PCT = 15` sets a hard cap ($15) that the cumulative total must never exceed — the budget is not dynamically split across tiers; it is a safety ceiling that, at current sizing, is never close to being reached. As the account grows, both the per-tier margin and the budget cap scale with it.
+- **Gridient DCA affordability.** Each DCA tier uses the **same fixed margin** as the initial entry (`order_size_usd`). On a $100 account with 0.25% sizing, that's $0.25 per tier. With `MAX_DCA_TIERS = 3`, the worst-case total deployed is $1.00 (initial entry + 3 DCA tiers). The `MAX_DCA_BUDGET_PCT = 15` sets a hard cap ($15) that the cumulative total must never exceed — the budget is not dynamically split across tiers; it is a safety ceiling that, at current sizing, is never close to being reached. As the account grows, both the per-tier margin and the budget cap scale with it.
 - **Cycle stop room.** With a 5% cycle stop (`CYCLE_STOP_PCT = 5.0`), the account can absorb a $5 adverse swing before the emergency exit fires. That's 20× the initial margin — a wide buffer relative to the position size.
 - **Compounding stays intact.** Because each loss is so small in absolute terms, a bad cycle doesn't materially impair the account's ability to run the next cycle at the same capacity.
 - **Wallet scaling.** The bot adjusts automatically for smaller wallets — leverage is raised first to meet Bybit's $5.10 minimum notional, and margin is only increased as a last resort for wallets below ~$20. See [Notional minimum enforcement](#notional-minimum-510--two-step-enforcement) for a wallet-size comparison table.
@@ -135,7 +135,7 @@ The most important risk control is **not entering bad trades in the first place*
   3. **RSI extreme** — rejects LONG above RSI 72 or SHORT below RSI 28. Entries at RSI extremes are statistically likely to pause or reverse before reaching TP.
   4. **Required volume spike** — rejects if volume spike is below 1.3×, regardless of how well the trade scores elsewhere. A move without participation lacks conviction.
   5. **Structural proximity** — rejects if entry is more than 0.4× ATR from the nearest swing level. An entry with no nearby support/resistance is "in open air" with no structural reason to hold or continue.
-- The selector then applies a profitability gate: if the safe TP (after a 15% pullback from the structural level) cannot return at least `MIN_ROM_PCT` on margin even at the symbol's max leverage, the trade is skipped entirely. **Note on fees:** Bybit's maximum taker fee at 100× leverage is approximately 15% of margin. The bot's ROM targets (20–35+%) are set well above this threshold, so fees do not threaten per-cycle profitability. Maker exits (Limit TP type) reduce this further.
+- The selector then applies a profitability gate: if the safe TP (after a 15% pullback from the structural level) cannot return at least `MIN_ROM_PCT` on margin even at the symbol's max leverage, the trade is skipped entirely. **Fees:** Bybit's taker fee (0.055%) plus maker TP exit (0.02%) totals ~0.075% of notional round-trip in the worst case. At 25% achieved ROM on a $0.25 margin trade, fees consume ~8% of gross profit. Maker-only entry (Modes B and C) reduces this to ~5%. See [Per-cycle economics](#per-cycle-economics-real-numbers-100-account) for the full fee breakdown.
 - A 7-factor confidence score (ADX, RSI, EMA stack, VWAP, volume spike, BB squeeze, 1h EMA) must clear a threshold before any order is placed.
 - Counter-regime trades (e.g. LONG when BTC is BEARISH) require a higher confidence score (70 vs 55).
 - BTC regime CHOPPY can optionally be skipped entirely (`SKIP_CHOPPY_REGIME = True`) instead of falling back to the orderbook-imbalance tiebreak — CHOPPY entries tend to be the lowest quality since there's no clear macro direction to lean on.
@@ -144,12 +144,12 @@ The most important risk control is **not entering bad trades in the first place*
 
 ### Layer 2 — Gridient (secondary defence)
 
-Gridient (Grid + Gradient) is the unified rescue system. Every 15 minutes while a position is open, the Position Manager deploys DCA limit orders at geometric ATR distances below the mark (long) or above (short). When the trade goes against entry, these orders average down the cost basis. As price recovers, the staggered TP ladder exits the position layer by layer.
+Gridient (Grid + Gradient) is the DCA recovery system. Every 15 minutes while a position is open, the Position Manager deploys DCA limit orders at geometric ATR distances below the mark (long) or above (short). When the trade goes against entry, these orders average down the cost basis. As price recovers, the staggered TP ladder exits the position layer by layer.
 
 Each DCA order carries its own embedded take-profit positioned at a geometric ATR distance, and all geometry scales dynamically with a continuously computed reversal risk factor.
 
 Key parameters:
-- `MAX_DCA_TIERS = 3` — maximum rescue tiers
+- `MAX_DCA_TIERS = 3` — maximum DCA tiers deployed
 - `MAX_DCA_BUDGET_PCT = 15` — hard cap as % of current wallet balance (recomputed each PM cycle, measured in margin value without leverage). This is a ceiling, not a pool — each tier consumes the same fixed `order_size_usd` margin, and placement stops if the cumulative total would exceed this cap.
 - `GEO_RATIO = 1.5` — geometric progression ratio (each tier is 1.5× further than the previous)
 
@@ -211,9 +211,9 @@ if drop_pct >= CYCLE_STOP_PCT (5%):
 
 ---
 
-## Gridient: rescue that pays
+## Gridient: DCA recovery
 
-The PM runs Gridient — the DCA recovery system. In v4 it's not just a rescue mechanism; at low reversal risk it's a profit engine.
+The PM runs Gridient — the DCA recovery system. At low reversal risk, filled tiers exit at full geometric TP, contributing profit to the cycle rather than just breaking even.
 
 A healthy bot pattern:
 ```
@@ -399,7 +399,7 @@ SKIP_CHOPPY_REGIME = False # True = skip the cycle entirely in CHOPPY BTC regime
 CYCLE_STOP_PCT   = 5.0     # Exit everything if equity drops this % from cycle start
 
 # Gridient grid
-MAX_DCA_TIERS      = 3     # Max rescue tiers
+MAX_DCA_TIERS      = 3     # Max DCA tiers
 MAX_DCA_BUDGET_PCT = 15.0  # Max total margin deployed to DCA tiers as % of wallet balance
 
 # Gridient geometric spacing
@@ -865,35 +865,48 @@ The reversal risk score (v4 tightened) drives Gridient TP placement asymmetrical
 
 In a healthy pullback — the expected case for a screener-selected trending coin — reversal risk stays low, and filled DCA tiers exit at full geometric TP for profit. The v4 structure-break threshold (3/4 closes required, up from 2/4) reduces false positives, keeping Gridient in profit mode more often.
 
-### What you should expect
+### Per-cycle economics (real numbers, $100 account)
 
-**On a $100 testnet account with 0.25% per-trade sizing:**
+A trade's gross profit before fees is `margin × achieved_ROM`. At 0.25% margin ($0.25) and typical 22–27% achieved ROM:
 
-| Metric | Value |
-|---|---|
-| **Trades per day** | 12–20 (multi-mode routing) |
-| **Clean TP rate** | 55–65% of entries hit TP without Gridient |
-| **Cycle profitability** | Near 100% — Gridient recovers the rest at profit |
-| **Per-cycle gain** | $0.04–0.06 (clean TP) / $0.03–0.05 (Gridient recovery) |
-| **Daily target** | 1.0% compound ($1.00 on $100) at 18 cycles |
+- **Clean TP cycle:** ~$0.055–0.068 gross (before fees)
+- **Gridient recovery cycle:** ~$0.035–0.050 gross (staggered TP exits)
+- **Cycle stop loss:** –$5.00 (5% of account, the emergency exit)
 
-**With 18 cycles/day at 60% clean TP + 40% Gridient recovery:**
+**Fees per cycle** (deducted from gross, not negligible at micro sizes):
 
-```
-18 × (0.60 × $0.0625 + 0.40 × $0.045) = $0.999/day = 0.999% daily
-```
+| Mode | Entry type | Entry fee | Exit fee | Total | As % of $0.0625 gross |
+|------|-----------|----------|---------|-------|---------------------|
+| Mode A (momentum) | Taker 0.055% | ~$0.0037 | Maker 0.02% ~$0.0014 | ~$0.005 | ~8% |
+| Mode B (pullback) | Maker 0.02% | ~$0.0014 | Maker 0.02% ~$0.0014 | ~$0.003 | ~5% |
+| Mode C (reversal) | Maker 0.02% | ~$0.0014 | Maker 0.02% ~$0.0014 | ~$0.003 | ~5% |
 
-**The compounding path:**
+Fees are charged on the notional value, not margin — so they're amplified by leverage. At $50 wallet with 41× leverage, the fee-to-gross ratio roughly doubles. At $10 wallet (margin override), it's worse still. **Below $50, the fee structure meaningfully erodes returns.**
 
-```
-Day 1:   $100.00  →   $101.00
-Day 30:  $134.78
-Day 90:  $244.86
-Day 180: $599.58
-Day 365: $3,778.34
-```
+**Net profit examples:**
 
-At $1,000 starting with the same 0.25% risk: ~$37,800 in one year. The math doesn't change — only the starting point.
+- Mode A clean TP: $0.0625 gross − $0.005 fees = **~$0.057** per cycle (0.057% of $100)
+- Mode B clean TP: $0.0625 gross − $0.003 fees = **~$0.060** per cycle
+- Gridient recovery: typically 60–80% of clean TP return → **~$0.035–0.050** net
+
+### The asymmetry (why entry quality matters)
+
+One cycle stop (−$5.00) costs roughly **80–100 profitable trades** to break even. A single bad week with 2 cycle stops across 25 trades wipes a month of gains.
+
+This asymmetry is why:
+- The screener and entry-quality gates are deliberately strict — they should skip 80–90% of ticks
+- `SELECTOR_SKIP` appearing most often in the monitoring summary is healthy behavior
+- The cycle stop rate (in `cycle_log.csv`) is the primary health metric, not the daily PnL
+
+A healthy bot should show fewer than 1 cycle stop per 25–30 completed cycles. If that rate climbs, entry-quality thresholds (`MIN_SCREENER_SCORE`, `MIN_ROM_PCT`, confidence floor) need tightening.
+
+### What to expect (realistic)
+
+- **Good day:** 8–14 trades, no cycle stop → **+$0.40–0.80** (0.4–0.8% of $100)
+- **Normal week:** 40–60 trades across 5–7 days, 0–1 cycle stop → **+$1.50–3.50**
+- **Bad week:** 2+ cycle stops → likely net loss
+
+These are ballpark estimates, not guarantees. Actual results depend on market conditions, screener quality, and the gap between testnet and live fills.
 
 ### What the v4 improvements do
 
@@ -904,7 +917,9 @@ At $1,000 starting with the same 0.25% risk: ~$37,800 in one year. The math does
 | Range reversal mode (C) | 2–4 extra trades/day in CHOPPY conditions |
 | Breakout screener bonus (+0.10) | Biases screener toward momentum-eligible coins |
 | Tightened structure break (3/4 closes) | Keeps Gridient in profit mode during healthy pullbacks |
-| Near-100% cycle profitability | Gridient rescues at profit, not break-even |
+| Gridient DCA recovery | Filled tiers exit at profit when the trend resumes |
+
+| Asymmetric TP scaling | Full profit on healthy pullbacks, fast exit on break-risk |
 
 ### Things that can derail profitability
 
