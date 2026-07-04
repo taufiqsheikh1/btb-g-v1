@@ -523,10 +523,9 @@ input[type="number"].micro-input { width: 64px; }
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 6px;
-  margin: 0 16px 10px;
+  margin: 0 16px 8px;
   overflow: hidden;
-  flex: 1;
-  min-height: 0;
+  max-height: 80px;
   overflow-y: auto;
 }
 .feed-body::-webkit-scrollbar { width: 3px; }
@@ -537,7 +536,7 @@ input[type="number"].micro-input { width: 64px; }
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 6px 10px;
+  padding: 5px 10px;
   border-bottom: 1px solid var(--border);
   font-family: var(--mono);
   font-size: 9px;

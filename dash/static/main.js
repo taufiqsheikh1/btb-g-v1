@@ -387,9 +387,10 @@ function render(d, animate) {
   balEl.textContent = d.wallet_balance != null ? "$" + fmtN(d.wallet_balance) : "—";
 
   const cumEl = document.getElementById("hero-cum-pnl");
-  if (d.cum_realised_pnl != null) {
-    cumEl.textContent = fmtP(d.cum_realised_pnl);
-    setColor(cumEl, d.cum_realised_pnl);
+  const pnl = d.hero_pnl != null ? d.hero_pnl : d.cum_realised_pnl;
+  if (pnl != null) {
+    cumEl.textContent = fmtP(pnl);
+    setColor(cumEl, pnl);
   } else {
     cumEl.textContent = "—";
   }

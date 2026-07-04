@@ -545,6 +545,8 @@ def compute_stats(wallet_balance=None, from_ms=None):
         "total_equity":     live_equity,
         "perp_upl":         live_perp_upl,
         "cum_realised_pnl": cum_realised_pnl,
+        # hero_pnl: filter-aware — shows filtered PnL when date set, lifetime otherwise
+        "hero_pnl":         trades_pnl if filter_start_ms > 0 else cum_realised_pnl,
 
         # ── Wallet curve (chart) ────────────────────────────────────────────
         "wallet_curve":     wallet_curve,
