@@ -79,18 +79,19 @@ Runs Flask on `0.0.0.0:5000`. API endpoints:
 | `/api/bot/status` | GET | Looper state, wallet balance, live position, tick rate, activity log |
 | `/api/looper/start` | POST | Starts looper in background thread |
 | `/api/looper/stop` | POST | Stops looper gracefully |
-| `/api/pipeline/once` | POST | Runs one pipeline tick inline |
+| `/api/pipeline/once` | POST | Runs one pipeline tick inline (backend only, no frontend button) |
+| `/api/watch/ping` | POST | Frontend heartbeat — keeps WebSocket alive while tab is open |
 
-**`compute_stats`** builds the equity curve by back-calculating historic balances from the live wallet balance minus cumulative trade PnL. Wallet snapshots are taken every 30 minutes for growth-rate computation. The `drift` field surfaces the gap between trade-only PnL and Bybit's canonical `cumRealisedPnl` (funding fees, adjustments).
+**`compute_stats`** builds the wallet equity curve by reverse-calculating historic balances from the live wallet balance backwards through trade PnL history. Each curve point is an actual wallet balance: last point = live wallet (from WS stream), each earlier point = next balance minus that trade's PnL. The chart respects the date filter — only shows data from the selected start date. Wallet snapshots are taken every 30 minutes for growth-rate computation.
 
 **Stats returned:**
 - `wallet_balance`, `total_equity`, `perp_upl`, `cum_realised_pnl` — live wallet
-- `wallet_curve` — `[{ts, balance}]` for the chart (wallet-anchored)
-- `trades_total`, `trades_pnl`, `trades_fees`, `drift` — trade-level reference
+- `hero_pnl` — PnL within the filtered date range (respects date filter)
+- `wallet_curve` — `[{ts, balance}]` chart array (wallet-anchored, reverse-calculated)
+- `trades_total`, `trades_pnl`, `trades_fees` — trade-level reference
 - `cycle_stats` — from `cycle_log.csv`: total_cycles, today_cycles, total_yield, avg_yield_per_cycle, gridient_cycles, gridient_pct, cycle_stops, last_stop_date, tp_hit, avg_reversal_risk
-- `starting_balance`, `growth_24h`, `growth_start`, `avg_daily_gain` — growth
+- `starting_balance`, `growth_24h`, `growth_start`, `avg_daily_gain` — growth (linear formula, works for negative growth)
 - `projection`, `days_to_10x`, `target_date`, `target_balance` — projection
-- `wallet_curve` — `[{ts, balance}]` chart array
 
 ### Frontend (`static/`)
 
@@ -107,7 +108,7 @@ Single-page app — no build step, no framework.
 5. **Yield bar** — 3-column: Gridient (% cycles using DCA), Stops (green ✓ if 0, red count + last date if >0), Cycles (total + TP hits)
 6. **Activity feed** — scrollable, color-coded tick log; absorbs remaining viewport space
 
-Auto-refresh: stats every 60s, bot status + position every 10s.
+Auto-refresh: trades + stats every 30s, bot status + position every 10s.
 
 ### Manual updater (`pnl.py`)
 
@@ -139,7 +140,7 @@ Always launch from the project root:
 python3 dash/app.py
 ```
 
-Open `http://localhost:5000`. The header has Start/Stop and Run Once buttons.
+Open `http://localhost:5000`. The header has Start/Stop and Refresh (↑) buttons.
 
 > The server binds to `0.0.0.0:5000`. On a remote server, use SSH port-forwarding — the dashboard has no authentication.
 
@@ -154,7 +155,8 @@ Open `http://localhost:5000`. The header has Start/Stop and Run Once buttons.
 
 ## Notes
 
-- The dashboard is read-only with respect to the bot — it never touches orders or state files except through Start/Stop/Once routes
-- `cum_realised_pnl` reflects Bybit's canonical realized PnL including funding fees — this is the source of truth for real PnL
+- The dashboard is read-only with respect to the bot — it never touches orders or state files except through Start/Stop routes
+- `wallet_curve` points are actual wallet balances, reverse-calculated from the live WebSocket stream through trade PnL history
+- `hero_pnl` shows PnL within the filtered date range; `cum_realised_pnl` is Bybit's lifetime account PnL
 - Growth percentages and projection require a live wallet balance. If the balance fetch fails they are omitted
 - The projection assumes current `avg_daily_gain` compounds indefinitely — illustrative, not a forecast
