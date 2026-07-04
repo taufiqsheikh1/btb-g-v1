@@ -389,7 +389,9 @@ function render(d, animate) {
     d.trades_total != null ? d.trades_total + " trades" : "";
 
   const avgEl = document.getElementById("hero-avg-daily");
-  avgEl.textContent = fmtPct(d.avg_daily_gain);
+  avgEl.textContent = d.avg_daily_gain != null
+    ? (d.avg_daily_gain >= 0 ? "+" : "") + d.avg_daily_gain.toFixed(4) + "%"
+    : "—";
   setColor(avgEl, d.avg_daily_gain);
   document.getElementById("hero-avg-sub").textContent = "/ day";
 
@@ -407,9 +409,11 @@ function render(d, animate) {
     document.getElementById(id).style.display =
       _chartMode === "projection" ? "" : "none";
   });
-  redrawChart();
+  try { redrawChart(); } catch (e) { console.error("Chart error:", e); }
 
   // Yield bar
+  const cs = d.cycle_stats || {};
+
   document.getElementById("yb-gridient").textContent = (cs.gridient_cycles || 0);
   document.getElementById("yb-gridient-sub").textContent = (cs.gridient_pct || 0) + "%";
   setColor(document.getElementById("yb-gridient"), cs.gridient_pct, cs.gridient_pct > 30 ? "is-amb" : "");

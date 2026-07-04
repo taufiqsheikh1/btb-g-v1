@@ -486,13 +486,13 @@ def compute_stats(wallet_balance=None, from_ms=None):
             growth_24h_pct = round((live_balance - bal_24h_ago) / bal_24h_ago * 100, 2) if live_balance and bal_24h_ago > 0 else None
             growth_start_pct = round((live_balance - first["wallet_balance"]) / first["wallet_balance"] * 100, 2) if live_balance and first["wallet_balance"] > 0 else None
             days_active = max((now_ms - first["timestamp_ms"]) / (1000 * 86400), 1)
-            avg_daily_gain = round(((live_balance / first["wallet_balance"]) ** (1 / days_active) - 1) * 100, 2) if live_balance and first["wallet_balance"] > 0 else None
+            avg_daily_gain = round(((live_balance / first["wallet_balance"]) ** (1 / days_active) - 1) * 100, 4) if live_balance and first["wallet_balance"] > 0 else None
     elif starting_balance and live_balance and starting_balance > 0:
         total_gain_pct = (live_balance - starting_balance) / starting_balance * 100
         growth_start_pct = round(total_gain_pct, 2)
         if filter_start_ms > 0:
             days_active = max((now_ms - filter_start_ms) / (1000 * 86400), 1)
-            avg_daily_gain = round(((live_balance / starting_balance) ** (1 / days_active) - 1) * 100, 2)
+            avg_daily_gain = round(((live_balance / starting_balance) ** (1 / days_active) - 1) * 100, 4)
 
     # ── Projection (anchored to live wallet balance) ────────────────────────────
     projection  = []
