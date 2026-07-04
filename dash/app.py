@@ -413,22 +413,30 @@ def compute_stats(wallet_balance=None, from_ms=None):
 
     all_trades_pnl = sum(t.get("closed_pnl", 0) for t in all_trades)
 
-    # ── Wallet curve: cumulative trade PnL from zero ─────────────────────────
-    # Shows the bot's PnL trajectory.  Filtered to from_ms when date set.
+    # ── Wallet curve: reverse-calculated from live wallet through trade history ───
+    # Each point = wallet balance at that moment.  Anchored to live wallet stream.
     snapshots = fetch_snapshots(conn)
-    wallet_curve = []
-    running = 0.0
-    for t in all_trades:
-        running = round(running + t.get("closed_pnl", 0), 4)
-        wallet_curve.append({"ts": t["updated_ms"], "balance": running})
-    if live_balance is not None and all_trades:
-        wallet_curve.append({"ts": int(time.time() * 1000), "balance": running})
+    wallet_curve_raw = []
+    if live_balance is not None:
+        running = live_balance
+        rev = []
+        for t in reversed(all_trades):
+            rev.append({"ts": t["updated_ms"], "balance": round(running, 4)})
+            running = round(running - t.get("closed_pnl", 0), 4)
+        wallet_curve_raw = list(reversed(rev))
+        wallet_curve_raw.append({"ts": int(time.time() * 1000), "balance": live_balance})
+    else:
+        running = 0.0
+        for t in all_trades:
+            running = round(running + t.get("closed_pnl", 0), 4)
+            wallet_curve_raw.append({"ts": t["updated_ms"], "balance": running})
 
-    # Filter curve to date range
+    # Filter to date range
+    wallet_curve = wallet_curve_raw
     if filter_start_ms > 0:
-        wallet_curve = [p for p in wallet_curve if p["ts"] >= filter_start_ms]
+        wallet_curve = [p for p in wallet_curve_raw if p["ts"] >= filter_start_ms]
 
-    # Starting balance
+    # Starting balance: first visible curve point (wallet value at filter start)
     starting_balance = wallet_curve[0]["balance"] if wallet_curve else None
 
     # ── Cycle stats (from cycle_log.csv) ───────────────────────────────────────
@@ -472,8 +480,8 @@ def compute_stats(wallet_balance=None, from_ms=None):
 
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
     ms_24h = now_ms - int(timedelta(hours=24).total_seconds() * 1000)
+    days_active = max((now_ms - filter_start_ms) / (1000 * 86400), 1) if filter_start_ms > 0 else 1
 
-    # ── Growth rates from wallet snapshots (or fallback) ────────────────────────
     growth_24h_pct = None
     growth_start_pct = None
     avg_daily_gain = None
@@ -485,14 +493,17 @@ def compute_stats(wallet_balance=None, from_ms=None):
             bal_24h_ago = snaps_24h[0]["wallet_balance"]
             growth_24h_pct = round((live_balance - bal_24h_ago) / bal_24h_ago * 100, 2) if live_balance and bal_24h_ago > 0 else None
             growth_start_pct = round((live_balance - first["wallet_balance"]) / first["wallet_balance"] * 100, 2) if live_balance and first["wallet_balance"] > 0 else None
-            days_active = max((now_ms - first["timestamp_ms"]) / (1000 * 86400), 1)
-            avg_daily_gain = round(((live_balance / first["wallet_balance"]) ** (1 / days_active) - 1) * 100, 4) if live_balance and first["wallet_balance"] > 0 else None
-    elif starting_balance and live_balance and starting_balance > 0:
+            days_active_snap = max((now_ms - first["timestamp_ms"]) / (1000 * 86400), 1)
+            snapshot_gain = round(((live_balance / first["wallet_balance"]) ** (1 / days_active_snap) - 1) * 100, 4) if live_balance and first["wallet_balance"] > 0 else None
+            # Only use snapshot gain if it produced non-zero growth; otherwise fall through
+            if snapshot_gain and snapshot_gain != 0:
+                avg_daily_gain = snapshot_gain
+
+    # Fall through to curve-based if snapshots didn't give a usable number
+    if avg_daily_gain is None and starting_balance and live_balance and starting_balance > 0:
         total_gain_pct = (live_balance - starting_balance) / starting_balance * 100
-        growth_start_pct = round(total_gain_pct, 2)
-        if filter_start_ms > 0:
-            days_active = max((now_ms - filter_start_ms) / (1000 * 86400), 1)
-            avg_daily_gain = round(((live_balance / starting_balance) ** (1 / days_active) - 1) * 100, 4)
+        growth_start_pct = growth_start_pct or round(total_gain_pct, 2)
+        avg_daily_gain = round(total_gain_pct / days_active, 4)
 
     # ── Projection (anchored to live wallet balance) ────────────────────────────
     projection  = []
