@@ -1,124 +1,64 @@
-/* main.js — BTB-G dashboard */
+/* main.js — BTB-G dashboard v2 */
 
-// ── State ─────────────────────────────────────────────────────────────────────
+// ── State ───────────────────────────────────────────────────────────────────
 let mainChart    = null;
-let _data        = null;          // full API response cache
-let _chartMode   = "history";     // "history" | "projection"
-let _targetBal   = null;          // current target balance (dollars)
-let _fromMs      = null;          // current history start filter (unix ms)
+let _data        = null;
+let _chartMode   = "history";
+let _targetBal   = null;
+let _looperRunning = false;
+let _fetchingCtrl  = false;
+let _fetchingOnce  = false;
 
-// ── Persistence (localStorage) ───────────────────────────────────────────────
-const LS_TARGET  = "btbg_target_balance";
-const LS_FROM_MS = "btbg_from_ms";
+const LS_TARGET = "btbg_target_balance";
 
 function savePrefs() {
-  try {
-    if (_targetBal != null) localStorage.setItem(LS_TARGET,  String(_targetBal));
-    if (_fromMs    != null) localStorage.setItem(LS_FROM_MS, String(_fromMs));
-  } catch(e) {}
+  try { if (_targetBal != null) localStorage.setItem(LS_TARGET, String(_targetBal)); } catch(e) {}
 }
-
 function loadPrefs() {
-  try {
-    const t = localStorage.getItem(LS_TARGET);
-    const f = localStorage.getItem(LS_FROM_MS);
-    if (t) _targetBal = parseFloat(t);
-    if (f) _fromMs    = parseInt(f, 10);
-  } catch(e) {}
+  try { const t = localStorage.getItem(LS_TARGET); if (t) _targetBal = parseFloat(t); } catch(e) {}
 }
 
-// ── Plugin registration ───────────────────────────────────────────────────────
+// ── Plugin registration ─────────────────────────────────────────────────────
 window.addEventListener("load", () => {
   try { if (window.ChartZoom) Chart.register(window.ChartZoom); } catch(e) {}
 });
 
-// ── Helpers ───────────────────────────────────────────────────────────────────
-function fmt(val, dec = 4) {
-  if (val == null) return "—";
-  const n = parseFloat(val);
-  return (n >= 0 ? "+" : "") + n.toFixed(dec);
+// ── Formatting helpers ──────────────────────────────────────────────────────
+function fmtP(n, dec) {
+  if (n == null) return "—";
+  const v = parseFloat(n);
+  return (v >= 0 ? "+" : "") + v.toFixed(dec || 2);
 }
+function fmtN(n, dec) { if (n == null) return "—"; return parseFloat(n).toFixed(dec || 2); }
 function fmtPct(val) {
   if (val == null) return "—";
-  const n = parseFloat(val);
-  return (n >= 0 ? "+" : "") + n.toFixed(2) + "%";
-}
-function setColor(el, val) {
-  el.classList.remove("positive", "negative");
-  if (val == null) return;
-  el.classList.add(parseFloat(val) >= 0 ? "positive" : "negative");
-}
-function countUp(el, target, dec, dur = 900, prefix = "") {
-  const t0 = performance.now(), abs = Math.abs(target), neg = target < 0;
-  function step(now) {
-    const p = Math.min((now - t0) / dur, 1);
-    const e = 1 - Math.pow(2, -10 * p);
-    el.textContent = (neg ? "-" : prefix) + (abs * e).toFixed(dec);
-    if (p < 1) requestAnimationFrame(step);
-    else el.textContent = (neg ? "-" : prefix) + abs.toFixed(dec);
-  }
-  requestAnimationFrame(step);
+  const v = parseFloat(val);
+  return (v >= 0 ? "+" : "") + v.toFixed(2) + "%";
 }
 function r4(n) { return Math.round(n * 10000) / 10000; }
 
-function msToDateValue(ms) {
-  // Returns "YYYY-MM-DD" for date input value
-  const d = new Date(ms);
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${y}-${m}-${day}`;
+function setColor(el, val, cls) {
+  el.classList.remove("is-pos", "is-neg", "is-amb");
+  if (val == null) return;
+  const c = cls || (parseFloat(val) >= 0 ? "is-pos" : "is-neg");
+  el.classList.add(c);
 }
 
-// ── Chart mode toggle ─────────────────────────────────────────────────────────
+// ── Chart mode toggle ───────────────────────────────────────────────────────
 function switchChart(mode) {
   _chartMode = mode;
-  document.getElementById("btn-history").classList.toggle("active",    mode === "history");
+  document.getElementById("btn-history").classList.toggle("active", mode === "history");
   document.getElementById("btn-projection").classList.toggle("active", mode === "projection");
-
   const projOnly = ["proj-controls", "proj-header", "proj-legend"];
   projOnly.forEach(id => {
-    document.getElementById(id).style.display =
-      mode === "projection" ? "" : "none";
+    document.getElementById(id).style.display = mode === "projection" ? "" : "none";
   });
-
   if (_data) redrawChart();
 }
 
-// ── Date editor ───────────────────────────────────────────────────────────────
-function openDateEditor() {
-  const wrap = document.getElementById("date-input-wrap");
-  const inp  = document.getElementById("date-input");
-  // Pre-fill with current from date
-  if (_fromMs) inp.value = msToDateValue(_fromMs);
-  else if (_data?.db_start_ms) inp.value = msToDateValue(_data.db_start_ms);
-  document.getElementById("date-edit-btn").style.display = "none";
-  wrap.style.display = "flex";
-  inp.focus();
-}
-function closeDateEditor() {
-  document.getElementById("date-input-wrap").style.display = "none";
-  document.getElementById("date-edit-btn").style.display   = "";
-}
-function applyDate() {
-  const val = document.getElementById("date-input").value;
-  closeDateEditor();
-  if (!val) return;
-  // Convert local date string to UTC midnight ms
-  const [y, m, d] = val.split("-").map(Number);
-  const ms = Date.UTC(y, m - 1, d);
-  if (isNaN(ms)) return;
-  // Clamp to db range
-  const min = _data?.db_start_ms ?? 0;
-  const max = Date.now();
-  _fromMs = Math.max(min, Math.min(ms, max));
-  savePrefs();
-  fetchStats();
-}
-
-// ── Target editor ─────────────────────────────────────────────────────────────
+// ── Target editor ───────────────────────────────────────────────────────────
 function openTargetEditor() {
-  document.getElementById("target-edit-btn").style.display   = "none";
+  document.getElementById("target-edit-btn").style.display = "none";
   document.getElementById("target-input-wrap").style.display = "flex";
   const inp = document.getElementById("target-input");
   inp.value = _targetBal != null ? _targetBal.toFixed(2) : "";
@@ -126,7 +66,7 @@ function openTargetEditor() {
 }
 function closeTargetEditor() {
   document.getElementById("target-input-wrap").style.display = "none";
-  document.getElementById("target-edit-btn").style.display   = "";
+  document.getElementById("target-edit-btn").style.display = "";
 }
 function applyTarget() {
   const val = parseFloat(document.getElementById("target-input").value);
@@ -137,17 +77,13 @@ function applyTarget() {
   updateProjectionUI();
   if (_chartMode === "projection") redrawChart();
 }
-
-// Enter key handling
 document.addEventListener("keydown", e => {
   if (e.key !== "Enter") return;
   if (document.getElementById("target-input-wrap")?.style.display !== "none")
     applyTarget();
-  if (document.getElementById("date-input-wrap")?.style.display !== "none")
-    applyDate();
 });
 
-// ── Build projection from cached data ─────────────────────────────────────────
+// ── Projection helpers ─────────────────────────────────────────────────────
 function buildProjection(walletBalance, avgDailyGain, targetBalance) {
   if (!avgDailyGain || avgDailyGain <= 0 || !walletBalance || !targetBalance) return [];
   const rate     = avgDailyGain / 100;
@@ -171,31 +107,34 @@ function calcCountdown(proj, targetBalance) {
   const last = proj[proj.length - 1];
   if (last.balance < targetBalance) return { days: null, dateStr: null };
   return {
-    days:    proj.length - 1,
+    days: proj.length - 1,
     dateStr: new Date(last.ts).toLocaleDateString("en-GB", {
       month: "short", day: "numeric", year: "numeric"
     })
   };
 }
 
-// ── Update projection UI (countdown + target display) ─────────────────────────
 function updateProjectionUI() {
   if (!_data) return;
-  const target = _targetBal ?? _data.starting_balance * 10;
-  if (target != null)
-    document.getElementById("target-display").textContent =
-      "Target $" + target.toFixed(2);
+  const target = _targetBal ?? _data.target_balance;
+  if (target != null) {
+    document.getElementById("target-display").textContent = "Target $" + target.toFixed(2);
+  }
 
-  const proj = buildProjection(_data.wallet_balance, _data.avg_daily_gain, target);
-  const { days, dateStr } = calcCountdown(proj, target);
+  const hasData = _data.wallet_balance && _data.avg_daily_gain && _data.avg_daily_gain > 0;
+  if (!hasData) {
+    document.getElementById("days-to-target").textContent = "—";
+    document.getElementById("target-date").textContent = "needs data";
+    return;
+  }
 
-  const daysEl = document.getElementById("days-to-target");
-  const dateEl = document.getElementById("target-date");
-  daysEl.textContent = days != null ? days : "—";
-  dateEl.textContent = dateStr ? "→ " + dateStr : "";
+  const proj = buildProjection(_data.wallet_balance, _data.avg_daily_gain, target || (_data.wallet_balance * 10));
+  const { days, dateStr } = calcCountdown(proj, target || (_data.wallet_balance * 10));
+  document.getElementById("days-to-target").textContent = days != null ? days : "—";
+  document.getElementById("target-date").textContent = dateStr ? "→ " + dateStr : "";
 }
 
-// ── Crosshair plugin ──────────────────────────────────────────────────────────
+// ── Crosshair plugin ────────────────────────────────────────────────────────
 const crosshairPlugin = {
   id: "crosshair",
   afterDraw(chart) {
@@ -211,53 +150,35 @@ const crosshairPlugin = {
   }
 };
 
-// ── Draw chart ────────────────────────────────────────────────────────────────
-function redrawChart() {
-  const ctx = document.getElementById("main-chart").getContext("2d");
-  if (mainChart) { mainChart.destroy(); mainChart = null; }
-  if (!_data) return;
-
-  const zoomAvail = !!(window.ChartZoom ||
-    (Chart.registry && Chart.registry.plugins.get("zoom")));
-
-  if (_chartMode === "history") {
-    drawHistoryChart(ctx, zoomAvail);
-  } else {
-    drawProjectionChart(ctx, zoomAvail);
-  }
-}
-
+// ── Shared chart config ─────────────────────────────────────────────────────
 function makeTimeScale(minMs, maxMs) {
   return {
     type: "time",
-    min:  minMs,
-    max:  maxMs,
+    min: minMs, max: maxMs,
     time: {
       displayFormats: {
-        hour:  "MMM d HH:mm",
-        day:   "MMM d",
-        week:  "MMM d",
-        month: "MMM yyyy",
+        hour: "MMM d HH:mm", day: "MMM d",
+        week: "MMM d", month: "MMM yyyy",
       }
     },
     ticks: {
       color: "#52525b",
-      font:  { family: "JetBrains Mono", size: 8 },
+      font: { family: "JetBrains Mono", size: 8 },
       maxTicksLimit: 6, maxRotation: 0, autoSkip: true,
     },
-    grid:   { display: false },
+    grid: { display: false },
     border: { display: false },
   };
 }
 
-function makeYScale() {
+function makeYScale(label) {
   return {
     display: true, position: "right",
-    grid:   { color: "#1e1e22" },
+    grid: { color: "#1e1e22" },
     border: { display: false },
     ticks: {
       color: "#52525b",
-      font:  { family: "JetBrains Mono", size: 9 },
+      font: { family: "JetBrains Mono", size: 9 },
       maxTicksLimit: 5,
       callback: v => "$" + v.toFixed(2),
     }
@@ -276,8 +197,8 @@ function makeTooltip(formatY) {
   return {
     backgroundColor: "#111113",
     borderColor: "#1e1e22", borderWidth: 1,
-    bodyColor: "#e4e4e7",   titleColor: "#52525b",
-    bodyFont:  { family: "JetBrains Mono", size: 10 },
+    bodyColor: "#e4e4e7", titleColor: "#52525b",
+    bodyFont: { family: "JetBrains Mono", size: 10 },
     titleFont: { family: "JetBrains Mono", size: 9 },
     padding: 10, displayColors: false,
     callbacks: {
@@ -294,26 +215,39 @@ function makeTooltip(formatY) {
   };
 }
 
-// History chart — jagged equity curve, y = cumulative PnL
-function drawHistoryChart(ctx, zoomAvail) {
-  const eq = _data.equity_curve;
-  if (!eq || eq.length === 0) return;
+// ── Chart drawing ───────────────────────────────────────────────────────────
+function redrawChart() {
+  const ctx = document.getElementById("main-chart").getContext("2d");
+  if (mainChart) { mainChart.destroy(); mainChart = null; }
+  if (!_data) return;
 
-  const pts   = eq.map(p => ({ x: p.ts, y: r4(p.pnl) }));
+  const zoomAvail = !!(window.ChartZoom ||
+    (Chart.registry && Chart.registry.plugins.get("zoom")));
+
+  if (_chartMode === "history") {
+    drawHistoryChart(ctx, zoomAvail);
+  } else {
+    drawProjectionChart(ctx, zoomAvail);
+  }
+}
+
+function drawHistoryChart(ctx, zoomAvail) {
+  const curve = _data.wallet_curve;
+  if (!curve || curve.length === 0) return;
+
+  const pts   = curve.map(p => ({ x: p.ts, y: r4(p.balance) }));
   const minMs = pts[0].x;
   const maxMs = pts[pts.length - 1].x;
-  const last  = pts[pts.length - 1].y;
-  const color = last >= 0 ? "#22c55e" : "#ff4757";
 
   mainChart = new Chart(ctx, {
     type: "line",
     plugins: [crosshairPlugin],
     data: { datasets: [{
-      label: "PnL",
+      label: "Balance",
       data: pts,
-      borderColor: color, borderWidth: 1.5,
+      borderColor: "#22c55e", borderWidth: 1.5,
       pointRadius: 0, pointHoverRadius: 4,
-      pointHoverBackgroundColor: color,
+      pointHoverBackgroundColor: "#22c55e",
       pointHoverBorderColor: "#09090b", pointHoverBorderWidth: 2,
       tension: 0, fill: false,
     }]},
@@ -326,45 +260,30 @@ function drawHistoryChart(ctx, zoomAvail) {
       },
       plugins: {
         legend: { display: false },
-        tooltip: makeTooltip(item =>
-          (item.parsed.y >= 0 ? "+" : "") + item.parsed.y.toFixed(4) + " USDT"
-        ),
+        tooltip: makeTooltip(item => "$" + item.parsed.y.toFixed(4)),
         ...(zoomAvail ? { zoom: makeZoomCfg(minMs, maxMs) } : {})
       },
       scales: {
         x: makeTimeScale(minMs, maxMs),
-        y: {
-          display: true, position: "right",
-          grid: { color: "#1e1e22" }, border: { display: false },
-          ticks: {
-            color: "#52525b",
-            font:  { family: "JetBrains Mono", size: 9 },
-            maxTicksLimit: 5,
-            callback: v => (v >= 0 ? "+" : "") + v.toFixed(2),
-          }
-        }
+        y: makeYScale()
       }
     }
   });
 }
 
-// Projection chart — actual balance + projected balance
 function drawProjectionChart(ctx, zoomAvail) {
-  const eq = _data.equity_curve;
-  if (!eq || eq.length === 0) return;
+  const curve = _data.wallet_curve;
+  if (!curve || curve.length === 0) return;
 
-  const sb = _data.starting_balance;
   const wb = _data.wallet_balance;
+  if (!wb || !_data.avg_daily_gain || _data.avg_daily_gain <= 0) return;
 
-  // Actual: convert cumulative PnL → absolute balance
-  const actualPts = eq.map(p => ({ x: p.ts, y: sb != null ? r4(sb + p.pnl) : r4(p.pnl) }));
+  const actualPts = curve.map(p => ({ x: p.ts, y: r4(p.balance) }));
 
-  // Projection: recompute with current target
-  const target = _targetBal ?? (sb != null ? r4(sb * 10) : null);
+  const target = _targetBal ?? _data.target_balance ?? (wb * 10);
   const proj   = buildProjection(wb, _data.avg_daily_gain, target);
   const projPts = proj.map(p => ({ x: p.ts, y: p.balance }));
 
-  // Target horizontal line — spans full x range
   const xStart = actualPts[0]?.x ?? Date.now();
   const xEnd   = projPts.length > 0
     ? projPts[projPts.length - 1].x
@@ -373,28 +292,22 @@ function drawProjectionChart(ctx, zoomAvail) {
     ? [{ x: xStart, y: target }, { x: xEnd, y: target }]
     : [];
 
-  // Pan limits: first actual → last projected
-  const minMs = xStart;
-  const maxMs = xEnd;
-
   mainChart = new Chart(ctx, {
     type: "line",
     plugins: [crosshairPlugin],
     data: { datasets: [
-      // Actual — solid, jagged
       {
         label: "Actual",
-        data:  actualPts,
+        data: actualPts,
         borderColor: "#22c55e", borderWidth: 1.5,
         pointRadius: 0, pointHoverRadius: 4,
         pointHoverBackgroundColor: "#22c55e",
         pointHoverBorderColor: "#09090b", pointHoverBorderWidth: 2,
         tension: 0, fill: false,
       },
-      // Projected — dim dashed, smooth
       {
         label: "Projected",
-        data:  projPts,
+        data: projPts,
         borderColor: "rgba(34,197,94,0.3)", borderWidth: 1.5,
         borderDash: [5, 4],
         pointRadius: 0, pointHoverRadius: 4,
@@ -402,10 +315,9 @@ function drawProjectionChart(ctx, zoomAvail) {
         pointHoverBorderColor: "#09090b", pointHoverBorderWidth: 2,
         tension: 0.4, fill: false,
       },
-      // Target line
       ...(targetPts.length ? [{
         label: "Target",
-        data:  targetPts,
+        data: targetPts,
         borderColor: "rgba(255,71,87,0.35)", borderWidth: 1,
         borderDash: [2, 6],
         pointRadius: 0, tension: 0, fill: false,
@@ -422,76 +334,78 @@ function drawProjectionChart(ctx, zoomAvail) {
         legend: { display: false },
         tooltip: makeTooltip(item => {
           if (item.dataset.label === "Target") return null;
-          const tag = item.dataset.label === "Projected" ? " (proj)" : "";
-          return "$" + item.parsed.y.toFixed(4) + tag;
+          return "$" + item.parsed.y.toFixed(4) + (item.dataset.label === "Projected" ? " (proj)" : "");
         }),
-        ...(zoomAvail ? { zoom: makeZoomCfg(minMs, maxMs) } : {})
+        ...(zoomAvail ? { zoom: makeZoomCfg(xStart, xEnd) } : {})
       },
       scales: {
-        x: makeTimeScale(minMs, maxMs),
+        x: makeTimeScale(xStart, xEnd),
         y: makeYScale(),
       }
     }
   });
 }
 
-// ── Render all stats ──────────────────────────────────────────────────────────
-function render(d, animate = true) {
+// ── Render all sections ─────────────────────────────────────────────────────
+function render(d, animate) {
   _data = d;
 
-  // Empty-range banner
+  // Empty banner
   const banner = document.getElementById("empty-banner");
   if (d.empty_range) {
-    const hasTrades = d.db_start_ms != null;
-    banner.innerHTML = hasTrades
-      ? 'No trades in this date range. <a href="#" onclick="resetDate();return false">Reset date filter</a>'
-      : "No trade data yet — run the bot first.";
     banner.style.display = "flex";
+    banner.innerHTML = d.db_start_ms
+      ? "No data in this range."
+      : "No trade data yet — run the bot first.";
   } else {
     banner.style.display = "none";
   }
 
-  // Set default target on first load if not saved
-  if (_targetBal == null && d.starting_balance != null)
-    _targetBal = r4(d.starting_balance * 10);
+  // Default target
+  if (_targetBal == null && d.target_balance != null)
+    _targetBal = r4(d.target_balance);
 
-  document.getElementById("last-updated").textContent = d.last_updated;
+  // Hero strip
+  const balEl = document.getElementById("hero-balance");
+  balEl.textContent = d.wallet_balance != null ? "$" + fmtN(d.wallet_balance) : "—";
 
-  // Hero: Balance
-  const balEl = document.getElementById("wallet-balance");
-  balEl.textContent = d.wallet_balance != null ? d.wallet_balance.toFixed(2) : "—";
-
-  // Hero: 24h sub-label under balance
-  const g24El = document.getElementById("growth-24h-hero");
-  g24El.textContent = fmtPct(d.growth_24h);
-  setColor(g24El, d.growth_24h);
-
-  // Hero: PnL + date label
-  document.getElementById("history-from").textContent = d.history_from;
-  const pnlEl = document.getElementById("total-pnl");
-  setColor(pnlEl, d.total_pnl);
-  if (animate) countUp(pnlEl, d.total_pnl, 4, 1000, "+");
-  else pnlEl.textContent = fmt(d.total_pnl, 4);
-
-  // Hero: since-start sub-label under PnL
-  const gsEl = document.getElementById("growth-start-hero");
-  gsEl.textContent = fmtPct(d.growth_start);
-  setColor(gsEl, d.growth_start);
-
-  // Date editor: set min/max bounds on the input
-  if (d.db_start_ms) {
-    const inp = document.getElementById("date-input");
-    inp.min = msToDateValue(d.db_start_ms);
-    inp.max = msToDateValue(Date.now());
+  const cumEl = document.getElementById("hero-cum-pnl");
+  if (d.cum_realised_pnl != null) {
+    cumEl.textContent = fmtP(d.cum_realised_pnl);
+    setColor(cumEl, d.cum_realised_pnl);
+  } else {
+    cumEl.textContent = "—";
   }
+
+  const driftEl = document.getElementById("hero-drift");
+  if (d.drift != null) {
+    driftEl.textContent = "drift " + fmtP(d.drift, 4);
+    driftEl.style.color = Math.abs(d.drift) > 0.01 ? "var(--amber)" : "";
+  } else {
+    driftEl.textContent = "";
+    driftEl.style.color = "";
+  }
+
+  const cs = d.cycle_stats || {};
+  document.getElementById("hero-cycles").textContent = cs.today_cycles || 0;
+  document.getElementById("hero-cycles-total").textContent = (cs.total_cycles || 0) + " all-time";
+
+  const ycEl = document.getElementById("hero-yield-cycle");
+  ycEl.textContent = fmtP(cs.avg_yield_per_cycle, 4);
+  setColor(ycEl, cs.avg_yield_per_cycle);
+
+  document.getElementById("hero-gridient-pct").textContent =
+    "gridient " + (cs.gridient_pct || 0) + "%";
+
+  const g24El = document.getElementById("hero-24h");
+  g24El.textContent = d.wallet_balance != null ? (d.growth_24h != null ? fmtPct(d.growth_24h) + " 24h" : "—") : "";
 
   // Projection UI
   document.getElementById("avg-daily-gain").textContent = fmtPct(d.avg_daily_gain);
   setColor(document.getElementById("avg-daily-gain"), d.avg_daily_gain);
   updateProjectionUI();
 
-  // Chart (respects current mode)
-  // Hide proj-only UI if in history mode
+  // Chart visibility
   const projOnly = ["proj-controls", "proj-header", "proj-legend"];
   projOnly.forEach(id => {
     document.getElementById(id).style.display =
@@ -499,188 +413,222 @@ function render(d, animate = true) {
   });
   redrawChart();
 
-  // Trade DNA
-  const wrEl = document.getElementById("win-rate");
-  setColor(wrEl, d.win_rate - 50);
-  if (animate) countUp(wrEl, d.win_rate, 1, 800);
-  else wrEl.textContent = d.win_rate.toFixed(1);
+  // Yield bar
+  document.getElementById("yb-cycles").textContent = cs.total_cycles || 0;
+  document.getElementById("yb-cycles-sub").textContent = (cs.tp_hit || 0) + " TP hit";
 
-  const pfEl = document.getElementById("profit-factor");
-  setColor(pfEl, d.profit_factor != null ? d.profit_factor - 1 : null);
-  if (d.profit_factor != null) {
-    if (animate) countUp(pfEl, d.profit_factor, 2, 800);
-    else pfEl.textContent = d.profit_factor.toFixed(2);
-  } else pfEl.textContent = "—";
+  const yyEl = document.getElementById("yb-yield");
+  yyEl.textContent = fmtP(cs.total_yield, 4);
+  setColor(yyEl, cs.total_yield);
+  document.getElementById("yb-yield-sub").textContent = "total";
 
-  const stEl = document.getElementById("streak");
-  setColor(stEl, d.streak_type === "win" ? 1 : -1);
-  if (animate) countUp(stEl, d.streak, 0, 600);
-  else stEl.textContent = d.streak;
-  document.getElementById("streak-label").textContent =
-    d.streak_type === "win" ? "W" : "L";
-  document.getElementById("total-trades").textContent = d.total_trades;
+  document.getElementById("yb-gridient").textContent = (cs.gridient_cycles || 0);
+  document.getElementById("yb-gridient-sub").textContent = (cs.gridient_pct || 0) + "%";
+  setColor(document.getElementById("yb-gridient"), cs.gridient_pct, cs.gridient_pct > 30 ? "is-amb" : "");
 
-  // Avg trade
-  const aw = document.getElementById("avg-win");
-  const al = document.getElementById("avg-loss");
-  const absW = Math.abs(d.avg_win), absL = Math.abs(d.avg_loss);
-  if (animate) { countUp(aw, absW, 4, 800); countUp(al, absL, 4, 800); }
-  else { aw.textContent = absW.toFixed(4); al.textContent = absL.toFixed(4); }
-  const tot = absW + absL || 1;
-  setTimeout(() => {
-    document.getElementById("ratio-win").style.width  = (absW / tot * 100) + "%";
-    document.getElementById("ratio-loss").style.width = (absL / tot * 100) + "%";
-  }, animate ? 400 : 0);
+  const stopsEl = document.getElementById("yb-stops");
+  stopsEl.textContent = cs.cycle_stops || 0;
+  const stopsSub = document.getElementById("yb-stops-sub");
+  if (cs.cycle_stops > 0) {
+    setColor(stopsEl, -1);
+    stopsSub.textContent = cs.last_stop_date ? "last " + cs.last_stop_date : "";
+  } else {
+    stopsEl.classList.remove("is-neg");
+    stopsEl.classList.add("is-pos");
+    stopsSub.textContent = "✓ none";
+  }
 
-  // Direction
-  const aL = Math.abs(d.long_pnl), aS = Math.abs(d.short_pnl), dt = aL + aS || 1;
-  setTimeout(() => {
-    document.getElementById("long-bar").style.width  = (aL / dt * 100) + "%";
-    document.getElementById("short-bar").style.width = (aS / dt * 100) + "%";
-  }, animate ? 300 : 0);
-  const lpEl = document.getElementById("long-pnl");
-  const spEl = document.getElementById("short-pnl");
-  setColor(lpEl, d.long_pnl); setColor(spEl, d.short_pnl);
-  lpEl.textContent = fmt(d.long_pnl, 2);
-  spEl.textContent = fmt(d.short_pnl, 2);
-  document.getElementById("long-count").textContent  = d.long_trades;
-  document.getElementById("short-count").textContent = d.short_trades;
+  const driftYb = document.getElementById("yb-drift");
+  if (d.drift != null) {
+    driftYb.textContent = fmtP(d.drift, 4);
+    setColor(driftYb, d.drift, Math.abs(d.drift) > 0.01 ? "is-amb" : "is-pos");
+  } else {
+    driftYb.textContent = "—";
+  }
+  document.getElementById("yb-drift-sub").textContent = "PnL gap";
+
+  // Footer
+  document.getElementById("footer-right").textContent = "Updated " + d.last_updated + " — " + (d.trades_total || 0) + " trades";
 }
 
-// ── Refresh ───────────────────────────────────────────────────────────────────
-async function doRefresh() {
-  const btn    = document.getElementById("refresh-btn");
-  const status = document.getElementById("refresh-status");
-  btn.disabled = true; btn.classList.add("spinning");
-  status.textContent = "";
+// ── Activity feed (from bot status) ─────────────────────────────────────────
+function renderFeed(lastTicks) {
+  const feed = document.getElementById("feed-body");
+  feed.innerHTML = "";
+
+  if (!lastTicks || lastTicks.length === 0) {
+    feed.innerHTML = '<div class="feed-empty">No ticks yet</div>';
+    return;
+  }
+
+  for (let i = lastTicks.length - 1; i >= 0; i--) {
+    const tk = lastTicks[i];
+    const item = document.createElement("div");
+    item.className = "feed-item";
+
+    let cls = "";
+    const act = tk.action || "";
+    if (act.indexOf("TRADE") >= 0) cls = "feed-tr";
+    else if (act.indexOf("TP") >= 0) cls = "feed-tp";
+    else if (act.indexOf("STOP") >= 0 || act.indexOf("ERROR") >= 0) cls = "feed-er";
+    else if (act.indexOf("COOLDOWN") >= 0) cls = "feed-co";
+    else if (act.indexOf("SKIP") >= 0) cls = "feed-sk";
+    else if (act.indexOf("PM") >= 0) cls = "feed-pm";
+    else cls = "feed-ok";
+    if (cls) item.classList.add(cls);
+
+    let html = '<span class="feed-time">' + (tk.time || "") + '</span>';
+    html += '<span class="feed-act">' + act + '</span>';
+    html += '<span class="feed-det">' + (tk.details || "") + '</span>';
+    item.innerHTML = html;
+    feed.appendChild(item);
+  }
+}
+
+// ── Position banner ─────────────────────────────────────────────────────────
+function renderPosition(pos, posDetails) {
+  const banner = document.getElementById("pos-banner");
+  if (!posDetails) {
+    banner.style.display = "none";
+    return;
+  }
+  banner.style.display = "flex";
+
+  const pd = posDetails;
+  const isLong = pd.side === "Buy" || pd.side === "Long";
+
+  const badge = document.getElementById("pos-side-badge");
+  badge.textContent = isLong ? "LONG" : "SHORT";
+  badge.className = "pos-side-badge " + (isLong ? "long" : "short");
+
+  document.getElementById("pos-name").textContent = pd.symbol || "—";
+  document.getElementById("pos-entry").textContent = "$" + fmtN(pd.entry_price);
+  document.getElementById("pos-mark").textContent = "$" + fmtN(pd.mark_price);
+
+  const uplEl = document.getElementById("pos-upl");
+  uplEl.textContent = fmtP(pd.unrealized_pnl, 4);
+  setColor(uplEl, pd.unrealized_pnl);
+
+  document.getElementById("pos-grid").textContent = pd.leverage + "x";
+  document.getElementById("pos-risk").textContent = pd.liq_price ? "liq $" + fmtN(pd.liq_price) : "";
+}
+
+// ── Header controls render ──────────────────────────────────────────────────
+function renderHeader(d) {
+  _looperRunning = d.looper_running;
+
+  const dot = document.getElementById("hd-dot");
+  const status = document.getElementById("hd-status");
+  const info = document.getElementById("hd-info");
+  const btn = document.getElementById("ctrl-toggle");
+
+  dot.classList.remove("run", "stop", "cool");
+  if (d.cooldown_active) {
+    dot.classList.add("cool");
+    status.textContent = "Cooldown";
+  } else if (d.looper_running) {
+    dot.classList.add("run");
+    status.textContent = "Running";
+  } else {
+    dot.classList.add("stop");
+    status.textContent = "Stopped";
+  }
+
+  const parts = [];
+  if (d.btc_regime) parts.push(d.btc_regime);
+  parts.push("Tick #" + ((d.today && d.today.tick_count) || 0));
+  info.textContent = parts.join(" · ") || "—";
+
+  btn.classList.remove("ctrl-btn-start", "ctrl-btn-stop");
+  if (d.looper_running) {
+    btn.classList.add("ctrl-btn-stop");
+    btn.textContent = "Stop";
+  } else {
+    btn.classList.add("ctrl-btn-start");
+    btn.textContent = "Start";
+  }
+}
+
+// ── Looper control ──────────────────────────────────────────────────────────
+async function toggleLooper() {
+  if (_fetchingCtrl) return;
+  _fetchingCtrl = true;
+  const btn = document.getElementById("ctrl-toggle");
+  btn.disabled = true;
+  btn.textContent = "…";
   try {
-    const url  = "/api/refresh" + (_fromMs ? `?from_ms=${_fromMs}` : "");
-    const resp = await fetch(url, { method: "POST" });
-    const d    = await resp.json();
-    if (d.error) { status.textContent = "Error: " + d.error; return; }
-    render(d, false);
-    const n = d.new_trades_fetched ?? 0;
-    status.textContent = n > 0
-      ? `↑ ${n} new trade${n > 1 ? "s" : ""} added` : "Up to date";
-    setTimeout(() => { status.textContent = ""; }, 3000);
-  } catch { status.textContent = "Connection failed."; }
-  finally { btn.disabled = false; btn.classList.remove("spinning"); }
+    if (_looperRunning) {
+      await fetch("/api/looper/stop",  { method: "POST" });
+    } else {
+      await fetch("/api/looper/start", { method: "POST" });
+    }
+  } catch (_) {}
+  await new Promise(r => setTimeout(r, 1200));
+  await fetchControlStatus();
+  btn.disabled = false;
+  _fetchingCtrl = false;
 }
 
-// ── Fetch stats ───────────────────────────────────────────────────────────────
-function fetchStats(animate = true) {
-  const url = "/api/stats" + (_fromMs ? `?from_ms=${_fromMs}` : "");
-  fetch(url)
-    .then(r => r.json())
-    .then(d => render(d, animate))
-    .catch(err => console.error("Fetch error:", err));
+async function runOnce() {
+  if (_fetchingOnce) return;
+  _fetchingOnce = true;
+  const btn = document.getElementById("ctrl-once");
+  btn.disabled = true;
+  try {
+    await fetch("/api/pipeline/once", { method: "POST" });
+  } catch (_) {}
+  await new Promise(r => setTimeout(r, 800));
+  await fetchControlStatus();
+  btn.disabled = false;
+  _fetchingOnce = false;
 }
 
-function resetDate() {
-  _fromMs = null;
-  savePrefs();
-  fetchStats();
+// ── Fetch helpers ───────────────────────────────────────────────────────────
+async function fetchStats(animate) {
+  try {
+    const r = await fetch("/api/stats");
+    const d = await r.json();
+    render(d, animate !== false);
+  } catch (e) {
+    console.error("Stats fetch error:", e);
+  }
 }
-
-// ── Boot ──────────────────────────────────────────────────────────────────────
-loadPrefs();
-
-// Init proj-only elements as hidden (default mode = history)
-["proj-controls", "proj-header", "proj-legend"].forEach(id => {
-  document.getElementById(id).style.display = "none";
-});
-
-fetchStats(true);
-
-// ── Control strip ──────────────────────────────────────────────────────────────
-
-let _looperRunning = false;
-let _fetchingLooper = false;
 
 async function fetchControlStatus() {
   try {
     const r = await fetch("/api/bot/status");
     const d = await r.json();
-    renderControlStrip(d);
+    renderHeader(d);
+    renderPosition(d.position, d.position_details);
+    renderFeed(d.last_ticks);
   } catch (e) {
-    // silent
+    console.error("Status fetch error:", e);
   }
 }
 
-function renderControlStrip(d) {
-  _looperRunning = d.looper_running;
-
-  const dot    = document.getElementById("cs-dot");
-  const status = document.getElementById("cs-status");
-  const info   = document.getElementById("cs-info");
-  const btn    = document.getElementById("cs-btn");
-
-  // Dot
-  dot.classList.remove("looper-ok", "looper-off", "looper-cool");
-  if (d.cooldown_active) {
-    dot.classList.add("looper-cool");
-  } else if (d.looper_running) {
-    dot.classList.add("looper-ok");
-  } else {
-    dot.classList.add("looper-off");
-  }
-
-  // Status text
-  status.textContent = d.looper_running ? "Running" : "Stopped";
-  if (d.cooldown_active) status.textContent = "Cooldown";
-
-  // Info line
-  const parts = [];
-  if (d.btc_regime) parts.push(d.btc_regime);
-  parts.push("Tick #" + (d.today.tick_count || 0));
-  if (d.has_position && d.position) {
-    parts.push(d.position.symbol + " " + d.position.direction);
-  }
-  parts.push("PnL $" + (d.today.pnl || 0).toFixed(4));
-  info.textContent = parts.join(" · ");
-
-  // Button
-  if (d.looper_running) {
-    btn.textContent = "Stop";
-    btn.classList.add("cs-btn-stop");
-    btn.classList.remove("cs-btn-start");
-  } else {
-    btn.textContent = "Start";
-    btn.classList.add("cs-btn-start");
-    btn.classList.remove("cs-btn-stop");
-  }
-}
-
-async function toggleLooper() {
-  if (_fetchingLooper) return;
-  _fetchingLooper = true;
-
-  const btn = document.getElementById("cs-btn");
+async function doRefresh() {
+  const btn = document.getElementById("refresh-btn");
   btn.disabled = true;
-  btn.textContent = "…";
-
   try {
-    if (_looperRunning) {
-      const r = await fetch("/api/looper/stop", { method: "POST" });
-      const d = await r.json();
-      if (!d.ok) console.warn("Looper stop:", d.message);
-    } else {
-      const r = await fetch("/api/looper/start", { method: "POST" });
-      const d = await r.json();
-      if (!d.ok) console.warn("Looper start:", d.message);
-    }
+    const r = await fetch("/api/refresh", { method: "POST" });
+    const d = await r.json();
+    render(d, false);
+    const n = d.new_trades_fetched ?? 0;
   } catch (e) {
-    console.warn("Looper toggle error:", e);
+    console.error("Refresh error:", e);
   }
-
-  // Wait for state to propagate
-  await new Promise(r => setTimeout(r, 1500));
-  await fetchControlStatus();
-
   btn.disabled = false;
-  _fetchingLooper = false;
 }
 
-// Poll control status every 10s
+// ── Boot ────────────────────────────────────────────────────────────────────
+loadPrefs();
+
+["proj-controls", "proj-header", "proj-legend"].forEach(id => {
+  document.getElementById(id).style.display = "none";
+});
+
+fetchStats(true);
 fetchControlStatus();
+
+setInterval(fetchStats, 60000);
 setInterval(fetchControlStatus, 10000);

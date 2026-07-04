@@ -26,30 +26,31 @@ from pathlib import Path
 from flask import Flask, jsonify, send_from_directory, request
 from core.exchange import get_wallet_balance_usdt, get_positions, _session as _bybit_session
 from paths import PNL_DB, TICK_LOG, HEARTBEAT, LAST_ORDER, DECISION, COOLDOWN, CYCLE_LOG, SCREENER_OUTPUT, PM_STATE
-from dash.db import get_conn, latest_stored_ms, fetch_range, insert_records
+from dash.db import get_conn, latest_stored_ms, fetch_range, insert_records, insert_snapshot, fetch_snapshots
+from dash import ws_client as _ws
 
 _here   = _os.path.dirname(_os.path.abspath(__file__))
 app     = Flask(__name__, static_folder=_os.path.join(_here, "static"), static_url_path="")
 DB_PATH = Path(PNL_DB)
 
 
-# ── DB helpers ────────────────────────────────────────────────────────────────
-
-def query(sql, params=()):
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    rows = conn.execute(sql, params).fetchall()
-    conn.close()
-    return [dict(r) for r in rows]
-
-
-# ── Live wallet balance ───────────────────────────────────────────────────────
+# ── Live wallet balance (WS first, REST fallback) ──────────────────────────────
 
 def fetch_wallet_balance():
+    ws_state = _ws.get_state()
+    if ws_state.get("connected") and ws_state.get("total_wallet_balance") is not None:
+        return {
+            "total_wallet_balance": ws_state["total_wallet_balance"],
+            "available_balance":    ws_state.get("total_available_balance", ws_state["total_wallet_balance"]),
+            "total_equity":         ws_state.get("total_equity"),
+            "total_perp_upl":       ws_state.get("total_perp_upl", 0.0),
+            "cum_realised_pnl":     ws_state.get("cum_realised_pnl", 0.0),
+        }
     try:
         result = get_wallet_balance_usdt()
         bal = result.get("total_wallet_balance", 0.0)
-        return bal if bal > 0 else None
+        if bal > 0:
+            return result
     except Exception as e:
         print(f"[balance] Error: {e}")
     return None
@@ -148,6 +149,18 @@ def _read_csv_last(path, n=10):
     return rows[-n:]
 
 
+def _read_csv(path):
+    rows = []
+    try:
+        with open(path, newline="") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                rows.append(row)
+    except Exception:
+        pass
+    return rows
+
+
 def _today_key():
     return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
@@ -181,24 +194,38 @@ def get_bot_status():
     except Exception:
         pass
 
-    # Live position from Bybit (unrealized PnL, mark price, liq price, etc.)
+    # Live position from WS (real-time) or REST (fallback)
     position_details = None
-    try:
-        positions = get_positions()
-        if positions:
-            p = positions[0]
-            position_details = {
-                "symbol":       p.get("symbol"),
-                "side":         p.get("side"),
-                "size":         float(p.get("size", 0)),
-                "entry_price":  float(p.get("avgPrice", 0)),
-                "mark_price":   float(p.get("markPrice", 0)),
-                "unrealized_pnl": round(float(p.get("unrealisedPnl", 0)), 4),
-                "liq_price":    float(p.get("liqPrice", 0)) if p.get("liqPrice") else None,
-                "leverage":     float(p.get("leverage", "1")),
-            }
-    except Exception:
-        pass
+    ws_state = _ws.get_state()
+    if ws_state.get("connected") and ws_state.get("position"):
+        p = ws_state["position"]
+        position_details = {
+            "symbol":       p.get("symbol"),
+            "side":         p.get("side"),
+            "size":         p.get("size", 0),
+            "entry_price":  p.get("entry_price", 0),
+            "mark_price":   p.get("mark_price", 0),
+            "unrealized_pnl": round(p.get("unrealised_pnl", 0), 4),
+            "liq_price":    p.get("liq_price"),
+            "leverage":     p.get("leverage", 1),
+        }
+    else:
+        try:
+            positions = get_positions()
+            if positions:
+                p = positions[0]
+                position_details = {
+                    "symbol":       p.get("symbol"),
+                    "side":         p.get("side"),
+                    "size":         float(p.get("size", 0)),
+                    "entry_price":  float(p.get("avgPrice", 0)),
+                    "mark_price":   float(p.get("markPrice", 0)),
+                    "unrealized_pnl": round(float(p.get("unrealisedPnl", 0)), 4),
+                    "liq_price":    float(p.get("liqPrice", 0)) if p.get("liqPrice") else None,
+                    "leverage":     float(p.get("leverage", "1")),
+                }
+        except Exception:
+            pass
 
     # PM state — grid tiers
     pm_state = _read_json(PM_STATE)
@@ -316,17 +343,25 @@ def compute_stats(wallet_balance=None, from_ms=None):
     """
     Compute all dashboard stats.
     from_ms: optional unix-ms timestamp — ignore trades before this time.
-             If None, uses the oldest trade in the DB.
+              If None, uses the oldest trade in the DB.
+
+    wallet_balance: dict from fetch_wallet_balance() or None.
+    Returns a complete stats dict for the frontend.
     """
 
-    # Always load all trades for the equity curve baseline,
-    # but filter for stats if from_ms is set.
-    all_trades = query("SELECT * FROM trades ORDER BY updated_ms ASC")
+    conn = get_conn()
 
-    # Determine starting timestamp for the "active" period
+    # ── Trade data from pnl.db (for reference, not for chart) ──────────────────
+    all_trades = []
+    try:
+        rows = conn.execute("SELECT * FROM trades ORDER BY updated_ms ASC").fetchall()
+        cols = [desc[0] for desc in conn.execute("SELECT * FROM trades LIMIT 0").description]
+        all_trades = [dict(zip(cols, r)) for r in rows]
+    except Exception:
+        pass
+
     db_start_ms = all_trades[0]["updated_ms"] if all_trades else None
 
-    # Filtered trades for stats
     if db_start_ms is not None and from_ms and from_ms > db_start_ms:
         trades = [t for t in all_trades if t["updated_ms"] >= from_ms]
         filter_start_ms = from_ms
@@ -334,87 +369,123 @@ def compute_stats(wallet_balance=None, from_ms=None):
         trades = all_trades
         filter_start_ms = db_start_ms or 0
 
-    # Empty states: never return {"error"} — always render the page with zeros
-    empty_range = len(trades) == 0
+    trades_total  = len(trades)
+    trades_pnl    = round(sum(t["closed_pnl"] for t in trades), 4)
+    trades_fees   = round(sum((t.get("open_fee", 0) or 0) + (t.get("close_fee", 0) or 0) for t in trades), 4)
 
-    total  = len(trades)
-    wins   = [t for t in trades if t["closed_pnl"] > 0]
-    losses = [t for t in trades if t["closed_pnl"] < 0]
+    wb_data = wallet_balance or {}
+    live_balance      = wb_data.get("total_wallet_balance")
+    live_equity       = wb_data.get("total_equity")
+    live_perp_upl     = wb_data.get("total_perp_upl", 0.0)
+    cum_realised_pnl  = wb_data.get("cum_realised_pnl", 0.0)
 
-    win_rate      = len(wins) / total * 100 if total else 0
-    avg_win       = sum(t["closed_pnl"] for t in wins)   / len(wins)   if wins   else 0
-    avg_loss      = sum(t["closed_pnl"] for t in losses) / len(losses) if losses else 0
-    gross_win     = sum(t["closed_pnl"] for t in wins)
-    gross_loss    = abs(sum(t["closed_pnl"] for t in losses))
-    profit_factor = round(gross_win / gross_loss, 3) if gross_loss else None
-    total_pnl     = sum(t["closed_pnl"] for t in trades)
+    all_trades_pnl = sum(t.get("closed_pnl", 0) for t in all_trades)
 
-    # Equity curve — filtered trades, cumulative from 0
-    equity  = []
-    running = 0.0
-    for t in trades:
-        running += t["closed_pnl"]
-        equity.append({"ts": t["updated_ms"], "pnl": round(running, 4)})
+    # ── Wallet curve: back-calculate historic balances from live wallet ─────────
+    # Starting point = current wallet balance minus all trade PnL
+    # Each point = previous point + that trade's closedPnl
+    snapshots = fetch_snapshots(conn)
+    wallet_curve = []
+    if live_balance is not None and all_trades:
+        running = round(live_balance - all_trades_pnl, 4)
+        for t in all_trades:
+            running = round(running + t.get("closed_pnl", 0), 4)
+            wallet_curve.append({"ts": t["updated_ms"], "balance": running})
+        # Append live balance as final point so chart reaches today
+        wallet_curve.append({"ts": int(time.time() * 1000), "balance": live_balance})
+    elif all_trades:
+        # No wallet balance yet — fallback: cumulative PnL from zero
+        running = 0.0
+        for t in all_trades:
+            running += t.get("closed_pnl", 0)
+            wallet_curve.append({"ts": t["updated_ms"], "balance": running})
 
-    # Long vs short
-    longs  = [t for t in trades if t["side"] == "Buy"]
-    shorts = [t for t in trades if t["side"] == "Sell"]
+    # Starting balance: first wallet snapshot, or first curve point, or fallback
+    starting_balance = None
+    if snapshots:
+        starting_balance = snapshots[0]["wallet_balance"]
+    elif wallet_curve:
+        starting_balance = wallet_curve[0]["balance"]
+    elif live_balance:
+        starting_balance = live_balance - all_trades_pnl
 
-    # Streak
-    streak, streak_type = 0, None
-    for t in reversed(trades):
-        outcome = "win" if t["closed_pnl"] > 0 else "loss"
-        if streak_type is None:
-            streak_type = outcome
-            streak = 1
-        elif outcome == streak_type:
-            streak += 1
-        else:
-            break
+    # Drift: gap between canonical cumRealisedPnl and trade-only pnl
+    drift = round(cum_realised_pnl - all_trades_pnl, 4) if cum_realised_pnl else None
+
+    # ── Cycle stats (from cycle_log.csv) ───────────────────────────────────────
+    cycles_raw = _read_csv(CYCLE_LOG)
+    today_key  = _today_key()
+    cycle_stats = {
+        "total_cycles": 0, "today_cycles": 0,
+        "total_yield": 0.0, "avg_yield_per_cycle": 0.0,
+        "gridient_cycles": 0, "gridient_pct": 0.0,
+        "cycle_stops": 0, "last_stop_date": None,
+        "tp_hit": 0, "avg_reversal_risk": 0.0,
+    }
+    if cycles_raw:
+        cycles_today = [c for c in cycles_raw if (c.get("timestamp", "") or "").startswith(today_key)]
+        all_cycles   = cycles_raw
+        stops        = [c for c in all_cycles if c.get("outcome") == "CYCLE_STOP"]
+        tp_hits      = [c for c in all_cycles if c.get("outcome") == "TP_HIT"]
+        gridient     = [c for c in all_cycles if str(c.get("risk_adjusted", "")).lower() == "true"]
+        pnls         = [float(c.get("pnl_usd", 0) or 0) for c in all_cycles]
+        risks        = [float(c.get("reversal_risk", 0) or 0) for c in all_cycles if c.get("reversal_risk")]
+
+        cycle_stats["total_cycles"]      = len(all_cycles)
+        cycle_stats["today_cycles"]      = len(cycles_today)
+        cycle_stats["total_yield"]       = round(sum(pnls), 4)
+        cycle_stats["avg_yield_per_cycle"] = round(sum(pnls) / len(all_cycles), 4) if all_cycles else 0.0
+        cycle_stats["gridient_cycles"]   = len(gridient)
+        cycle_stats["gridient_pct"]      = round(len(gridient) / len(all_cycles) * 100, 1) if all_cycles else 0.0
+        cycle_stats["cycle_stops"]       = len(stops)
+        cycle_stats["tp_hit"]            = len(tp_hits)
+        cycle_stats["avg_reversal_risk"] = round(sum(risks) / len(risks), 2) if risks else 0.0
+
+        if stops:
+            last_stop_ts = stops[-1].get("timestamp", "")
+            try:
+                dt = datetime.fromisoformat(last_stop_ts.replace("Z", "+00:00"))
+                cycle_stats["last_stop_date"] = dt.strftime("%b %d")
+            except Exception:
+                cycle_stats["last_stop_date"] = last_stop_ts[:10] if len(last_stop_ts) >= 10 else "?"
+
+    conn.close()
 
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
     ms_24h = now_ms - int(timedelta(hours=24).total_seconds() * 1000)
-    start_ms = filter_start_ms
 
-    def pnl_since(since_ms):
-        return sum(t["closed_pnl"] for t in trades if t["updated_ms"] >= since_ms)
+    # ── Growth rates from wallet snapshots (or fallback) ────────────────────────
+    growth_24h_pct = None
+    growth_start_pct = None
+    avg_daily_gain = None
 
-    def growth_pct(gained, base):
-        if not base or base == 0:
-            return None
-        return round((gained / abs(base)) * 100, 2)
+    if snapshots and len(snapshots) >= 2:
+        first = snapshots[0]
+        snaps_24h = [s for s in snapshots if s["timestamp_ms"] >= ms_24h]
+        if snaps_24h and first["wallet_balance"] > 0:
+            bal_24h_ago = snaps_24h[0]["wallet_balance"]
+            growth_24h_pct = round((live_balance - bal_24h_ago) / bal_24h_ago * 100, 2) if live_balance and bal_24h_ago > 0 else None
+            growth_start_pct = round((live_balance - first["wallet_balance"]) / first["wallet_balance"] * 100, 2) if live_balance and first["wallet_balance"] > 0 else None
+            days_active = max((now_ms - first["timestamp_ms"]) / (1000 * 86400), 1)
+            avg_daily_gain = round(((live_balance / first["wallet_balance"]) ** (1 / days_active) - 1) * 100, 2) if live_balance and first["wallet_balance"] > 0 else None
+    elif starting_balance and live_balance and starting_balance > 0:
+        total_gain_pct = (live_balance - starting_balance) / starting_balance * 100
+        growth_start_pct = round(total_gain_pct, 2)
+        if filter_start_ms > 0:
+            days_active = max((now_ms - filter_start_ms) / (1000 * 86400), 1)
+            avg_daily_gain = round(((live_balance / starting_balance) ** (1 / days_active) - 1) * 100, 2)
 
-    if wallet_balance is not None:
-        starting_balance = wallet_balance - total_pnl
-        balance_24h_ago  = wallet_balance - pnl_since(ms_24h)
-        g_start = growth_pct(total_pnl,         starting_balance)
-        g_24h   = growth_pct(pnl_since(ms_24h), balance_24h_ago)
-    else:
-        starting_balance = None
-        g_start = g_24h = None
-
-    # Avg daily gain
-    try:
-        days_active = max((now_ms - start_ms) / (1000 * 86400), 1)
-        if wallet_balance is not None and starting_balance and starting_balance != 0:
-            avg_daily_gain = round(
-                (total_pnl / abs(starting_balance)) / days_active * 100, 2)
-        else:
-            avg_daily_gain = None
-    except Exception:
-        avg_daily_gain = None
-
-    # Default 10x projection
+    # ── Projection (anchored to live wallet balance) ────────────────────────────
     projection  = []
     days_to_10x = None
     target_date = None
+    target_balance = (starting_balance * 10) if starting_balance else (live_balance * 10 if live_balance else None)
     try:
         if (avg_daily_gain is not None and avg_daily_gain > 0
-                and wallet_balance is not None
-                and starting_balance and starting_balance > 0):
-            target_balance = starting_balance * 10
+                and live_balance and live_balance > 0
+                and target_balance and target_balance > live_balance):
             rate       = avg_daily_gain / 100
-            bal        = wallet_balance
+            bal        = live_balance
             ms_per_day = 86400 * 1000
             day        = 0
             max_days   = 3650
@@ -438,32 +509,40 @@ def compute_stats(wallet_balance=None, from_ms=None):
         history_from_str = "—"
 
     return {
-        "total_trades":     total,
-        "total_pnl":        round(total_pnl, 4),
-        "wallet_balance":   wallet_balance,
-        "win_rate":         round(win_rate, 2),
-        "avg_win":          round(avg_win, 4),
-        "avg_loss":         round(avg_loss, 4),
-        "profit_factor":    profit_factor,
-        "streak":           streak,
-        "streak_type":      streak_type,
-        "long_trades":      len(longs),
-        "short_trades":     len(shorts),
-        "long_pnl":         round(sum(t["closed_pnl"] for t in longs),  4),
-        "short_pnl":        round(sum(t["closed_pnl"] for t in shorts), 4),
-        "growth_24h":       g_24h,
-        "growth_start":     g_start,
-        "avg_daily_gain":   avg_daily_gain,
-        "projection":       projection,
-        "days_to_10x":      days_to_10x,
-        "target_date":      target_date,
-        "starting_balance": round(starting_balance, 4) if starting_balance else None,
-        "history_from":     history_from_str,
-        "history_from_ms":  filter_start_ms,
-        "db_start_ms":      db_start_ms,
-        "last_updated":     datetime.now(timezone.utc).strftime("%H:%M UTC"),
-        "equity_curve":     equity,
-        "empty_range":      empty_range,
+        # ── Wallet / equity (live) ──────────────────────────────────────────
+        "wallet_balance":   live_balance,
+        "total_equity":     live_equity,
+        "perp_upl":         live_perp_upl,
+        "cum_realised_pnl": cum_realised_pnl,
+
+        # ── Wallet curve (chart) ────────────────────────────────────────────
+        "wallet_curve":     wallet_curve,
+
+        # ── Trade-level reference ───────────────────────────────────────────
+        "trades_total":     trades_total,
+        "trades_pnl":       trades_pnl,
+        "trades_fees":      trades_fees,
+        "drift":            drift,
+
+        # ── Cycle yield (from cycle_log.csv) ────────────────────────────────
+        "cycle_stats":      cycle_stats,
+
+        # ── Growth & projection ─────────────────────────────────────────────
+        "starting_balance":  round(starting_balance, 4) if starting_balance else None,
+        "growth_24h":        growth_24h_pct,
+        "growth_start":      growth_start_pct,
+        "avg_daily_gain":    avg_daily_gain,
+        "projection":        projection,
+        "days_to_10x":       days_to_10x,
+        "target_date":       target_date,
+        "target_balance":    round(target_balance, 4) if target_balance else None,
+
+        # ── Meta ─────────────────────────────────────────────────────────────
+        "history_from":      history_from_str,
+        "history_from_ms":   filter_start_ms,
+        "db_start_ms":       db_start_ms,
+        "last_updated":      datetime.now(timezone.utc).strftime("%H:%M UTC"),
+        "empty_range":       trades_total == 0,
     }
 
 
@@ -482,6 +561,8 @@ def stats():
     """
     from_ms_param = request.args.get("from_ms", type=int)
     balance = fetch_wallet_balance()
+    if balance and balance.get("total_wallet_balance", 0) > 0:
+        _snapshot_wallet(balance, cooldown_s=1800)
     return jsonify(compute_stats(wallet_balance=balance, from_ms=from_ms_param))
 
 
@@ -490,6 +571,8 @@ def refresh():
     from_ms_param = request.args.get("from_ms", type=int)
     new_trades = run_incremental_fetch()
     balance    = fetch_wallet_balance()
+    if balance and balance.get("total_wallet_balance", 0) > 0:
+        _snapshot_wallet(balance)
     data       = compute_stats(wallet_balance=balance, from_ms=from_ms_param)
     data["new_trades_fetched"] = new_trades
     return jsonify(data)
@@ -519,10 +602,32 @@ def pipeline_once():
     return jsonify(run_pipeline_once())
 
 
-@app.route("/live")
-def live():
-    return send_from_directory(_os.path.join(_here, "static"), "live.html")
+def _snapshot_wallet(balance, cooldown_s=0):
+    """Store a wallet balance snapshot. Skips if within cooldown_s seconds of last snap."""
+    now_ms = int(time.time() * 1000)
+    if cooldown_s > 0:
+        conn = get_conn()
+        try:
+            row = conn.execute(
+                "SELECT MAX(timestamp_ms) FROM wallet_snapshots"
+            ).fetchone()
+            if row and row[0] and (now_ms - row[0]) < cooldown_s * 1000:
+                conn.close()
+                return
+        except Exception:
+            pass
+        conn.close()
+    conn = get_conn()
+    insert_snapshot(conn, {
+        "timestamp_ms":    now_ms,
+        "wallet_balance":  balance.get("total_wallet_balance", 0),
+        "total_equity":    balance.get("total_equity", 0),
+        "unrealised_pnl":  balance.get("total_perp_upl", 0),
+        "cum_realised_pnl": balance.get("cum_realised_pnl", 0),
+    })
+    conn.close()
 
 
 if __name__ == "__main__":
+    _ws.start()
     app.run(host="0.0.0.0", port=5000, debug=False)

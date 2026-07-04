@@ -33,6 +33,20 @@ def get_conn():
     conn.execute("""
         CREATE INDEX IF NOT EXISTS idx_updated_ms ON trades(updated_ms)
     """)
+    for col, typ in [("open_fee", "REAL"), ("close_fee", "REAL"), ("exec_type", "TEXT")]:
+        try:
+            conn.execute(f"ALTER TABLE trades ADD COLUMN {col} {typ}")
+        except sqlite3.OperationalError:
+            pass
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS wallet_snapshots (
+            timestamp_ms    INTEGER PRIMARY KEY,
+            wallet_balance  REAL,
+            total_equity    REAL,
+            unrealised_pnl  REAL,
+            cum_realised_pnl REAL
+        )
+    """)
     conn.commit()
     return conn
 
@@ -57,8 +71,8 @@ def insert_records(conn, records):
                 INSERT OR IGNORE INTO trades
                     (order_id, symbol, side, qty, avg_entry, avg_exit,
                      closed_pnl, closed_size, leverage, created_ms,
-                     updated_ms, timestamp_utc)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                     updated_ms, timestamp_utc, open_fee, close_fee, exec_type)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     r.get("orderId", ""),
@@ -75,6 +89,9 @@ def insert_records(conn, records):
                     datetime.fromtimestamp(
                         int(r.get("updatedTime", 0)) / 1000, tz=timezone.utc
                     ).isoformat(),
+                    float(r.get("openFee", 0)),
+                    float(r.get("closeFee", 0)),
+                    str(r.get("execType", "")),
                 ),
             )
             if conn.execute("SELECT changes()").fetchone()[0]:
@@ -132,3 +149,40 @@ def db_summary(conn):
     total_trades = conn.execute("SELECT COUNT(*) FROM trades").fetchone()[0]
     total_pnl    = conn.execute("SELECT SUM(closed_pnl) FROM trades").fetchone()[0] or 0.0
     return total_trades, total_pnl
+
+
+def insert_snapshot(conn, snapshot):
+    """Insert or replace a wallet balance snapshot. snapshot dict keys:
+    timestamp_ms, wallet_balance, total_equity, unrealised_pnl, cum_realised_pnl."""
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO wallet_snapshots
+            (timestamp_ms, wallet_balance, total_equity,
+             unrealised_pnl, cum_realised_pnl)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (int(snapshot["timestamp_ms"]),
+         float(snapshot["wallet_balance"]),
+         float(snapshot["total_equity"]),
+         float(snapshot["unrealised_pnl"]),
+         float(snapshot["cum_realised_pnl"])),
+    )
+    conn.commit()
+
+
+def fetch_snapshots(conn, since_ms=0):
+    """Return wallet snapshots as list of dicts, ordered by time."""
+    rows = conn.execute(
+        "SELECT * FROM wallet_snapshots WHERE timestamp_ms >= ? ORDER BY timestamp_ms ASC",
+        (int(since_ms),)
+    ).fetchall()
+    return [
+        {
+            "timestamp_ms":    r[0],
+            "wallet_balance":  r[1],
+            "total_equity":    r[2],
+            "unrealised_pnl":  r[3],
+            "cum_realised_pnl": r[4],
+        }
+        for r in rows
+    ]

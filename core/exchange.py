@@ -172,18 +172,23 @@ def get_wallet_balance_usdt():
         r = _session.get_wallet_balance(accountType="UNIFIED", coin="USDT")
         result_list = r.get("result", {}).get("list", [])
         if not result_list:
-            return {"total_wallet_balance": 0.0, "available_balance": 0.0}
+            return {"total_wallet_balance": 0.0, "available_balance": 0.0,
+                    "total_equity": 0.0, "total_perp_upl": 0.0, "cum_realised_pnl": 0.0}
 
         account_data = result_list[0]
         coin_list = account_data.get("coin", [])
 
         total_balance = safe_float(account_data.get("totalWalletBalance"))
         avail_balance = safe_float(account_data.get("totalAvailableBalance", total_balance))
+        total_equity  = safe_float(account_data.get("totalEquity", total_balance))
+        total_perp_upl = safe_float(account_data.get("totalPerpUPL", 0.0))
 
+        cum_realised_pnl = 0.0
         if coin_list:
             coin_data = coin_list[0]
             coin_wallet = safe_float(coin_data.get("walletBalance"), total_balance)
             coin_avail  = safe_float(coin_data.get("availableToWithdraw"), coin_wallet)
+            cum_realised_pnl = safe_float(coin_data.get("cumRealisedPnl", 0.0))
             if coin_wallet > 0.0:
                 total_balance = coin_wallet
             if coin_avail > 0.0:
@@ -192,10 +197,14 @@ def get_wallet_balance_usdt():
         return {
             "total_wallet_balance": round(total_balance, 2),
             "available_balance":    round(avail_balance, 2),
+            "total_equity":         round(total_equity, 2),
+            "total_perp_upl":       round(total_perp_upl, 4),
+            "cum_realised_pnl":     round(cum_realised_pnl, 4),
         }
     except Exception as e:
         print(f"⚠️ Failed to parse Unified wallet balance: {e}")
-        return {"total_wallet_balance": 0.0, "available_balance": 0.0}
+        return {"total_wallet_balance": 0.0, "available_balance": 0.0,
+                "total_equity": 0.0, "total_perp_upl": 0.0, "cum_realised_pnl": 0.0}
 
 
 def get_positions():

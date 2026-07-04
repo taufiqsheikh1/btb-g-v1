@@ -3,76 +3,83 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>BTB-G · Performance</title>
+  <title>BTB-G</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
 
+  <!-- ═══ Header ══════════════════════════════════════════════════════════════ -->
   <header>
     <span class="wordmark">BTB<span class="accent">·</span>G</span>
     <div class="header-right">
-      <button class="refresh-btn" id="refresh-btn" onclick="doRefresh()">↻</button>
-      <span class="last-updated" id="last-updated">—</span>
+      <span class="hd-dot" id="hd-dot"></span>
+      <span class="hd-status" id="hd-status">—</span>
+      <span class="hd-info" id="hd-info">—</span>
+      <button class="ctrl-btn ctrl-btn-start" id="ctrl-toggle" onclick="toggleLooper()">Start</button>
+      <button class="ctrl-btn-once" id="ctrl-once" onclick="runOnce()" title="Run pipeline once">&#x21bb;</button>
+      <button class="refresh-btn" id="refresh-btn" onclick="doRefresh()">&#x21bb;</button>
     </div>
   </header>
 
-  <!-- Control strip -->
-  <a class="control-strip" id="control-strip" href="/live">
-    <span class="cs-left">
-      <span class="cs-dot" id="cs-dot"></span>
-      <span class="cs-status" id="cs-status">—</span>
-      <span class="cs-sep">·</span>
-      <span class="cs-info" id="cs-info">—</span>
-    </span>
-    <span class="cs-right">
-      <button class="cs-btn" id="cs-btn" type="button" onclick="event.preventDefault();event.stopPropagation();toggleLooper()">—</button>
-    </span>
-  </a>
+  <main id="page-main">
 
-  <main>
-
-    <!-- 1. Hero: Balance (+ 24h) | PnL (+ since start) -->
-    <section class="hero">
-      <div class="hero-block">
-        <span class="hero-label">Balance</span>
-        <div class="hero-number-row">
-          <span class="hero-value" id="wallet-balance">—</span>
-          <span class="hero-unit">USDT</span>
-        </div>
-        <span class="hero-sub" id="growth-24h-hero">—</span>
+    <!-- ═══ Hero strip ═══════════════════════════════════════════════════════ -->
+    <section class="hero-strip" id="hero-strip">
+      <div class="hero-cell">
+        <span class="hero-cell-label">Balance</span>
+        <span class="hero-cell-val" id="hero-balance">—</span>
+        <span class="hero-cell-sub" id="hero-24h">—</span>
       </div>
-      <div class="hero-divider"></div>
-      <div class="hero-block">
-        <div class="hero-label-row">
-          <span class="hero-label">PnL since
-            <span id="history-from" class="hero-label-date">—</span>
-          </span>
-          <!-- History start date editor -->
-          <div class="inline-editor" id="date-editor">
-            <button class="micro-btn" id="date-edit-btn" onclick="openDateEditor()">✎</button>
-            <div class="micro-input-wrap" id="date-input-wrap" style="display:none">
-              <input class="micro-input date-input" id="date-input" type="date" />
-              <button class="micro-confirm-btn" onclick="applyDate()">✓</button>
-              <button class="micro-cancel-btn" onclick="closeDateEditor()">✕</button>
-            </div>
-          </div>
-        </div>
-        <div class="hero-number-row">
-          <span class="hero-value" id="total-pnl">—</span>
-          <span class="hero-unit">USDT</span>
-        </div>
-        <span class="hero-sub" id="growth-start-hero">—</span>
+      <div class="hero-cell">
+        <span class="hero-cell-label">Real PnL</span>
+        <span class="hero-cell-val" id="hero-cum-pnl">—</span>
+        <span class="hero-cell-sub" id="hero-drift">—</span>
+      </div>
+      <div class="hero-cell">
+        <span class="hero-cell-label">Cycles</span>
+        <span class="hero-cell-val" id="hero-cycles">—</span>
+        <span class="hero-cell-sub" id="hero-cycles-total">—</span>
+      </div>
+      <div class="hero-cell">
+        <span class="hero-cell-label">Yield / Cycle</span>
+        <span class="hero-cell-val" id="hero-yield-cycle">—</span>
+        <span class="hero-cell-sub" id="hero-gridient-pct">—</span>
       </div>
     </section>
 
-    <div class="empty-banner" id="empty-banner" style="display:none"></div>
+    <!-- ═══ Position ═════════════════════════════════════════════════════════ -->
+    <section class="pos-banner" id="pos-banner" style="display:none">
+      <div class="pos-banner-left">
+        <span class="pos-side-badge" id="pos-side-badge">—</span>
+        <span class="pos-name" id="pos-name">—</span>
+      </div>
+      <div class="pos-banner-mid">
+        <div class="pos-metric">
+          <span class="pos-m-label">Entry</span>
+          <span class="pos-m-val" id="pos-entry">—</span>
+        </div>
+        <div class="pos-metric">
+          <span class="pos-m-label">Mark</span>
+          <span class="pos-m-val" id="pos-mark">—</span>
+        </div>
+        <div class="pos-metric">
+          <span class="pos-m-label">UPL</span>
+          <span class="pos-m-val" id="pos-upl">—</span>
+        </div>
+        <div class="pos-metric">
+          <span class="pos-m-label">Grid</span>
+          <span class="pos-m-val" id="pos-grid">—</span>
+        </div>
+      </div>
+      <div class="pos-banner-right">
+        <span class="pos-risk" id="pos-risk">—</span>
+      </div>
+    </section>
 
-    <!-- 2. Chart section: toggle + chart -->
+    <!-- ═══ Chart ════════════════════════════════════════════════════════════ -->
     <section class="chart-section">
-
-      <!-- Toggle switch -->
       <div class="chart-top-bar">
         <div class="chart-toggle">
           <button class="toggle-btn active" id="btn-history"
@@ -80,8 +87,6 @@
           <button class="toggle-btn" id="btn-projection"
                   onclick="switchChart('projection')">Projection</button>
         </div>
-
-        <!-- Projection-only controls (hidden when in history mode) -->
         <div class="proj-controls" id="proj-controls">
           <div class="inline-editor" id="target-editor">
             <span class="micro-label" id="target-display">Target $—</span>
@@ -98,7 +103,6 @@
         </div>
       </div>
 
-      <!-- Projection header (days countdown + avg daily) — hidden in history mode -->
       <div class="proj-header" id="proj-header">
         <div class="proj-countdown">
           <span class="proj-days" id="days-to-target">—</span>
@@ -112,7 +116,6 @@
         </div>
       </div>
 
-      <!-- Legend (projection mode only) -->
       <div class="proj-legend" id="proj-legend">
         <span class="legend-dot actual"></span><span class="legend-text">Actual</span>
         <span class="legend-dot projected"></span><span class="legend-text">Projected</span>
@@ -125,74 +128,47 @@
       <div class="chart-hint">Pinch · Scroll · Drag</div>
     </section>
 
-    <!-- 3. Trade Stats -->
-    <section class="dna-section">
-      <span class="section-label">Trade Stats</span>
-      <div class="dna-grid">
-        <div class="dna-block">
-          <span class="dna-label">Win Rate</span>
-          <span class="dna-value" id="win-rate">—</span>
-          <span class="dna-unit">%</span>
+    <!-- ═══ Yield bar ════════════════════════════════════════════════════════ -->
+    <section class="yield-bar">
+      <div class="yield-grid">
+        <div class="yield-block">
+          <span class="yield-label">Cycles</span>
+          <span class="yield-val" id="yb-cycles">—</span>
+          <span class="yield-sub" id="yb-cycles-sub"></span>
         </div>
-        <div class="dna-block">
-          <span class="dna-label">Prof. Factor</span>
-          <span class="dna-value" id="profit-factor">—</span>
+        <div class="yield-block">
+          <span class="yield-label">Yield</span>
+          <span class="yield-val" id="yb-yield">—</span>
+          <span class="yield-sub" id="yb-yield-sub"></span>
         </div>
-        <div class="dna-block">
-          <span class="dna-label">Streak</span>
-          <span class="dna-value" id="streak">—</span>
-          <span class="dna-unit" id="streak-label"></span>
+        <div class="yield-block">
+          <span class="yield-label">Gridient</span>
+          <span class="yield-val" id="yb-gridient">—</span>
+          <span class="yield-sub" id="yb-gridient-sub"></span>
         </div>
-        <div class="dna-block">
-          <span class="dna-label">Trades</span>
-          <span class="dna-value" id="total-trades">—</span>
+        <div class="yield-block">
+          <span class="yield-label">Stops</span>
+          <span class="yield-val" id="yb-stops">—</span>
+          <span class="yield-sub" id="yb-stops-sub"></span>
         </div>
-      </div>
-    </section>
-
-    <!-- 4. Avg Trade -->
-    <section class="avgwl-section">
-      <span class="section-label">Avg Trade</span>
-      <div class="avgwl-row">
-        <div class="avgwl-block">
-          <span class="avgwl-tag win-tag">WIN</span>
-          <span class="avgwl-val positive" id="avg-win">—</span>
-          <span class="avgwl-unit">USDT</span>
-        </div>
-        <div class="avgwl-ratio-bar">
-          <div class="ratio-fill-win"  id="ratio-win"></div>
-          <div class="ratio-fill-loss" id="ratio-loss"></div>
-        </div>
-        <div class="avgwl-block right">
-          <span class="avgwl-tag loss-tag">LOSS</span>
-          <span class="avgwl-val negative" id="avg-loss">—</span>
-          <span class="avgwl-unit">USDT</span>
+        <div class="yield-block">
+          <span class="yield-label">Drift</span>
+          <span class="yield-val" id="yb-drift">—</span>
+          <span class="yield-sub" id="yb-drift-sub"></span>
         </div>
       </div>
     </section>
 
-    <!-- 5. Direction -->
-    <section class="dir-section">
-      <span class="section-label">Direction</span>
-      <div class="dir-bars">
-        <div class="dir-row">
-          <span class="dir-label">Long</span>
-          <div class="dir-track"><div class="dir-fill long" id="long-bar"></div></div>
-          <span class="dir-val" id="long-pnl">—</span>
-        </div>
-        <div class="dir-row">
-          <span class="dir-label">Short</span>
-          <div class="dir-track"><div class="dir-fill short" id="short-bar"></div></div>
-          <span class="dir-val" id="short-pnl">—</span>
-        </div>
+    <!-- ═══ Activity feed ════════════════════════════════════════════════════ -->
+    <section class="feed-section">
+      <div class="feed-header">
+        <span class="feed-title">Activity</span>
+        <span class="feed-footer-right" id="footer-right">—</span>
       </div>
-      <div class="dir-counts">
-        <span id="long-count">—</span> long &nbsp;·&nbsp;
-        <span id="short-count">—</span> short
-      </div>
+      <div class="feed-body" id="feed-body"></div>
     </section>
 
-    <div class="refresh-status" id="refresh-status"></div>
+    <div class="empty-banner" id="empty-banner" style="display:none"></div>
 
   </main>
 
