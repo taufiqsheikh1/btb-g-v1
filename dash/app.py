@@ -413,35 +413,28 @@ def compute_stats(wallet_balance=None, from_ms=None):
 
     all_trades_pnl = sum(t.get("closed_pnl", 0) for t in all_trades)
 
-    # ── Wallet curve: back-calculate balances from live wallet ──────────────
-    # The DB has the bot's full trade history.  The live wallet balance (from
-    # the WS stream) is the anchor.  Each point = starting_balance + cumulative
-    # trade PnL, where starting_balance = live_balance - total_trade_pnl.
+    # ── Wallet curve: cumulative trade PnL from zero ─────────────────────────
+    # Shows the bot's PnL trajectory.  Filtered to from_ms when date set.
     snapshots = fetch_snapshots(conn)
     wallet_curve = []
+    running = 0.0
+    for t in all_trades:
+        running = round(running + t.get("closed_pnl", 0), 4)
+        wallet_curve.append({"ts": t["updated_ms"], "balance": running})
     if live_balance is not None and all_trades:
-        start_bal = round(live_balance - all_trades_pnl, 4)
-        running = start_bal
-        for t in all_trades:
-            running = round(running + t.get("closed_pnl", 0), 4)
-            wallet_curve.append({"ts": t["updated_ms"], "balance": running})
-        # Append live wallet as final anchor (for reaching today)
-        wallet_curve.append({"ts": int(time.time() * 1000), "balance": live_balance})
-    else:
-        running = 0.0
-        for t in all_trades:
-            running = round(running + t.get("closed_pnl", 0), 4)
-            wallet_curve.append({"ts": t["updated_ms"], "balance": running})
+        wallet_curve.append({"ts": int(time.time() * 1000), "balance": running})
 
-    # Starting balance: from curve, or first snapshot, or fallback
-    starting_balance = None
-    if wallet_curve:
-        starting_balance = wallet_curve[0]["balance"]
-    elif snapshots:
-        starting_balance = snapshots[0]["wallet_balance"]
+    # Filter curve to date range
+    if filter_start_ms > 0:
+        wallet_curve = [p for p in wallet_curve if p["ts"] >= filter_start_ms]
 
-    # Drift: gap between canonical cumRealisedPnl and trade-only pnl
-    drift = round(cum_realised_pnl - all_trades_pnl, 4) if cum_realised_pnl else None
+    # Starting balance
+    starting_balance = wallet_curve[0]["balance"] if wallet_curve else None
+
+    # ── Avg daily PnL (respects date filter) ─────────────────────────────────
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    days_active = max((now_ms - filter_start_ms) / (1000 * 86400), 1) if filter_start_ms > 0 else 1
+    avg_daily_pnl = round(trades_pnl / days_active, 4) if trades_pnl else 0.0
 
     # ── Cycle stats (from cycle_log.csv) ───────────────────────────────────────
     cycles_raw = _read_csv(CYCLE_LOG)
@@ -540,24 +533,19 @@ def compute_stats(wallet_balance=None, from_ms=None):
         history_from_str = "—"
 
     return {
-        # ── Wallet / equity (live) ──────────────────────────────────────────
         "wallet_balance":   live_balance,
         "total_equity":     live_equity,
         "perp_upl":         live_perp_upl,
         "cum_realised_pnl": cum_realised_pnl,
-        # hero_pnl: filter-aware — shows filtered PnL when date set, lifetime otherwise
-        "hero_pnl":         trades_pnl if filter_start_ms > 0 else cum_realised_pnl,
+        "hero_pnl":         trades_pnl,
+        "avg_daily_pnl":    avg_daily_pnl,
 
-        # ── Wallet curve (chart) ────────────────────────────────────────────
         "wallet_curve":     wallet_curve,
 
-        # ── Trade-level reference ───────────────────────────────────────────
         "trades_total":     trades_total,
         "trades_pnl":       trades_pnl,
         "trades_fees":      trades_fees,
-        "drift":            drift,
 
-        # ── Cycle yield (from cycle_log.csv) ────────────────────────────────
         "cycle_stats":      cycle_stats,
 
         # ── Growth & projection ─────────────────────────────────────────────

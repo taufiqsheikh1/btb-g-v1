@@ -386,27 +386,20 @@ function render(d, animate) {
   balEl.textContent = d.wallet_balance != null ? "$" + fmtN(d.wallet_balance) : "—";
 
   const cumEl = document.getElementById("hero-cum-pnl");
-  const pnl = d.hero_pnl != null ? d.hero_pnl : d.cum_realised_pnl;
-  if (pnl != null) {
-    cumEl.textContent = fmtP(pnl);
-    setColor(cumEl, pnl);
-  } else {
-    cumEl.textContent = "—";
-  }
+  const pnl = d.hero_pnl != null ? d.hero_pnl : 0;
+  cumEl.textContent = fmtP(pnl, 2);
+  setColor(cumEl, pnl);
 
-  const cs = d.cycle_stats || {};
-  document.getElementById("hero-cycles").textContent = cs.today_cycles || 0;
-  document.getElementById("hero-cycles-total").textContent = (cs.total_cycles || 0) + " all-time";
+  document.getElementById("hero-pnl-sub").textContent =
+    d.trades_total != null ? d.trades_total + " trades" : "";
 
-  const ycEl = document.getElementById("hero-yield-cycle");
-  ycEl.textContent = fmtP(cs.avg_yield_per_cycle, 4);
-  setColor(ycEl, cs.avg_yield_per_cycle);
-
-  document.getElementById("hero-gridient-pct").textContent =
-    "gridient " + (cs.gridient_pct || 0) + "%";
+  const avgEl = document.getElementById("hero-avg-daily");
+  avgEl.textContent = fmtP(d.avg_daily_pnl, 4);
+  setColor(avgEl, d.avg_daily_pnl);
+  document.getElementById("hero-avg-sub").textContent = "/ day";
 
   const g24El = document.getElementById("hero-24h");
-  g24El.textContent = d.wallet_balance != null ? (d.growth_24h != null ? fmtPct(d.growth_24h) + " 24h" : "—") : "";
+  g24El.textContent = d.growth_24h != null ? fmtPct(d.growth_24h) + " 24h" : "";
 
   // Projection UI
   document.getElementById("avg-daily-gain").textContent = fmtPct(d.avg_daily_gain);
@@ -438,14 +431,8 @@ function render(d, animate) {
     stopsSub.textContent = "✓ none";
   }
 
-  const driftYb = document.getElementById("yb-drift");
-  if (d.drift != null) {
-    driftYb.textContent = fmtP(d.drift, 4);
-    setColor(driftYb, d.drift, Math.abs(d.drift) > 0.01 ? "is-amb" : "is-pos");
-  } else {
-    driftYb.textContent = "—";
-  }
-  document.getElementById("yb-drift-sub").textContent = "funding gap";
+  document.getElementById("yb-cycles").textContent = cs.total_cycles || 0;
+  document.getElementById("yb-cycles-sub").textContent = (cs.tp_hit || 0) + " TP hit";
 
   // Footer
   document.getElementById("footer-right").textContent = "Updated " + d.last_updated + " — " + (d.trades_total || 0) + " trades";

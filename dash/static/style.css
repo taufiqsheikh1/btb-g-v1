@@ -161,7 +161,7 @@ main {
 /* ── Hero strip ───────────────────────────────────────────────────────────── */
 .hero-strip {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(3, 1fr);
   border-bottom: 1px solid var(--border);
   gap: 1px;
   background: var(--border);
@@ -266,11 +266,12 @@ main {
 
 /* ── Chart section ────────────────────────────────────────────────────────── */
 .chart-section {
-  flex: 1;
-  min-height: 0;
+  flex: 0 0 auto;
+  height: 48vh;
+  min-height: 200px;
   display: flex;
   flex-direction: column;
-  padding: 10px 16px 6px;
+  padding: 8px 16px 4px;
   border-bottom: 1px solid var(--border);
 }
 .chart-top-bar {
