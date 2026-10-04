@@ -20,3 +20,6 @@ TESTNET = True
 # "Limit"  → passive fill at the target price (default, avoids slippage)
 # "Market" → immediate fill when triggered (guarantees exit, accepts slippage)
 TP_ORDER_TYPE  = "Limit"
+
+# Weekend trading — False = no NEW trades Sat/Sun UTC (PM still manages open trades)
+WEEKEND_TRADING_ENABLED = False
