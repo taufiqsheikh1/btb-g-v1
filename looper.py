@@ -119,7 +119,8 @@ def main():
     print(f"\n{'━'*55}")
     print(f"  🔄  LOOPER STARTED")
     print(f"  📅  {now()}")
-    print(f"  ⏱️   Position check + SGSO  : every {CHECK_INTERVAL_SECONDS // 60} minutes")
+    print(f"  ⏱️   Position check        : every {CHECK_INTERVAL_SECONDS // 60} minutes")
+    print(f"  ⏱️   SGSO entries          : every {CHECK_INTERVAL_SECONDS // 60 * 2} minutes (even ticks)")
     print(f"  ⏱️   Position Manager (PM)  : every {PM_INTERVAL_SECONDS // 60} minutes")
     print(f"{'━'*55}")
     print("  Press Ctrl+C to stop.\n")
@@ -147,12 +148,16 @@ def main():
                     print(f"    ⏸️   Position held — PM not due yet "
                           f"({remaining:.0f}s until next PM run).")
             else:
-                weekend_off = not getattr(config, "WEEKEND_TRADING_ENABLED", False)
-                if weekend_off and is_weekend_utc():
-                    print(f"    ⏸️  Weekend pause — skipping SGSO (PM still active if position opens).")
+                tick_index = int(time.time()) // CHECK_INTERVAL_SECONDS
+                if tick_index % 2 == 1:
+                    print(f"    ⏳  SGSO runs every 10 min — entry check on next even tick, waiting.")
                 else:
-                    print(f"    ✅  No active positions — running SGSO.")
-                    run_sgso()
+                    weekend_off = not getattr(config, "WEEKEND_TRADING_ENABLED", False)
+                    if weekend_off and is_weekend_utc():
+                        print(f"    ⏸️  Weekend pause — skipping SGSO (PM still active if position opens).")
+                    else:
+                        print(f"    ✅  No active positions — running SGSO.")
+                        run_sgso()
 
         except Exception as e:
             print(f"  ❌  Position check failed: {e}")
