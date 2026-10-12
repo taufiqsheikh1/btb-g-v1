@@ -40,7 +40,7 @@ MAX_DCA_TIERS            = 3      # Maximum number of scaling safety levels allo
 DCA_MIN_DISTANCE_ATR     = 0.5    # Minimum ATR multiples between mark and first DCA
 DCA_TIER_SPACING_ATR     = 0.4    # Minimum ATR spacing between consecutive DCA tiers
 MAX_TOTAL_ALLOCATION_USD = 25.0   # Absolute guardrail to prevent runaway exposure
-TP_RECALIBRATE_INTERVAL  = 3600   # Seconds between TP recalibrations (1 hour)
+TP_RECALIBRATE_INTERVAL  = 1800   # Seconds between TP recalibrations (30 min)
 TP_MIN_UNITS             = 2      # Minimum filled units before TP management activates
 MIN_TP_PROFIT_ATR        = 0.3    # Minimum TP distance from DCA entry in ATR units
 
@@ -212,7 +212,7 @@ def consult_gemini_tp_recalibrate(symbol, side, total_active_qty, unit_qty,
                                    existing_tp_orders, atr_15m, rsi_15m,
                                    highs, lows, bid_ratio, order_size_usd, btc):
     """
-    Hourly TP recalibration consultation.
+    30-minute TP recalibration consultation.
 
     Gemini returns structural TARGET ZONES — price levels it identifies as
     meaningful resistance (LONG) or support (SHORT). Python converts these
@@ -223,7 +223,7 @@ def consult_gemini_tp_recalibrate(symbol, side, total_active_qty, unit_qty,
         for o in existing_tp_orders
     ]
 
-    prompt = f"""You are a scalping exit strategist performing an hourly review of active take-profit orders on a leveraged position.
+    prompt = f"""You are a scalping exit strategist performing a 30-minute review of active take-profit orders on a leveraged position.
 
 POSITION STATE:
 - Symbol: {symbol}
@@ -264,7 +264,7 @@ Do NOT calculate: qty per zone, exact order sizes, staircase arithmetic. Those a
 """
 
     system = (
-        "You are a surgical scalping exit engine performing an hourly TP audit. "
+        "You are a surgical scalping exit engine performing a 30-minute TP audit. "
         "Identify structural levels with precision. Only recommend REPLACE when structure "
         "has genuinely shifted. Do not do arithmetic."
     )
@@ -279,7 +279,7 @@ Do NOT calculate: qty per zone, exact order sizes, staircase arithmetic. Those a
         "required": ["action", "tp_target_zones", "reason"],
     }
 
-    print("🧠 Consulting Gemini for hourly TP recalibration...")
+    print("🧠 Consulting Gemini for 30-min TP recalibration...")
     try:
         result = ask_gemini_structured(prompt, system=system, schema=schema)
         print(f"   Verdict: {result.get('action')} | Reason: {result.get('reason', '')}")
@@ -455,7 +455,7 @@ def manage_tp_orders(symbol, side, position_idx, active_tp_orders, total_active_
                      original_leverage, unrealized_pnl, pnl_pct, atr_15m, rsi_15m,
                      highs, lows, bid_ratio, order_size_usd, min_qty, qty_step, tick_size, btc):
     """
-    Hourly TP recalibration. Sends full position state and existing TP orders to Gemini.
+    30-minute TP recalibration. Sends full position state and existing TP orders to Gemini.
     Gemini returns structural TARGET ZONES. Python converts these to valid orders:
     - Direction validation (profitable side of mark)
     - Qty sizing from margin/leverage
@@ -470,7 +470,7 @@ def manage_tp_orders(symbol, side, position_idx, active_tp_orders, total_active_
            (o.get("reduceOnly") == True or str(o.get("reduceOnly", "")).lower() == "true")
     ]
 
-    print(f"\n📋 Hourly TP recalibration — {len(directional_tp_orders)} existing standalone TP order(s) found.")
+    print(f"\n📋 30-min TP recalibration — {len(directional_tp_orders)} existing standalone TP order(s) found.")
 
     decision      = consult_gemini_tp_recalibrate(
         symbol, side, total_active_qty, unit_qty, active_units_count,
@@ -571,7 +571,7 @@ def manage_tp_orders(symbol, side, position_idx, active_tp_orders, total_active_
             if r.get("retCode") == 0:
                 print(f"      ✅ Placed at {p_price}")
                 log_risk_action(symbol, f"TP_RECALIBRATE_{idx + 1}", p_qty, p_price,
-                                f"Hourly recalibration. {tp_reason}")
+                                f"30-min recalibration. {tp_reason}")
             else:
                 print(f"      ⚠️ Rejected: {r.get('retMsg')} (Code: {r.get('retCode')})")
         except Exception as ex:
@@ -732,7 +732,7 @@ def execute_strategy():
             min_qty, qty_step, tick_size,
         )
 
-    # ── Hourly TP recalibration ───────────────────────────────────────────────
+    # ── 30-min TP recalibration ────────────────────────────────────────────────
     now_ts                = time.time()
     elapsed_since_tp      = now_ts - pm_state.get("last_tp_run", 0)
     position_notional_usd = total_active_qty * mark_price
