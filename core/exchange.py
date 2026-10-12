@@ -374,6 +374,17 @@ def calc_qty(entry_price, leverage, order_size_usd, min_qty, qty_step):
     qty = _round_step(raw_qty, qty_step)
     if qty < min_qty:
         qty = min_qty
+    # Post-round floor: rounding DOWN can drag value back under Bybit's
+    # 5 USDT minimum (e.g. 9.75 → 9 coins × $0.5231 = $4.71 → rejected 110094).
+    # Ceil one step so value lands back at/above $5.1 (mirrors pm.py DCA guard).
+    if qty * entry_price < 5.0:
+        decimals = len(str(qty_step).rstrip("0").split(".")[-1]) if qty_step < 1 else 0
+        steps = math.ceil((5.1 / entry_price) / qty_step)
+        qty = round(steps * qty_step, decimals)
+        if qty < min_qty:
+            qty = min_qty
+        print(f"    ⚡  Post-round value below $5 — ceiled qty to {qty} "
+              f"(value ~${round(qty * entry_price, 2)}).")
     return qty
 
 
