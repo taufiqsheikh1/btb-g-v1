@@ -156,6 +156,7 @@ DECISION LOGIC:
 - HOLD: Grid appropriately placed. No recalibration needed.
 - REPLACE_GRID: Grid stale, misaligned, or price moved enough that levels are no longer meaningful.
 - CRITICAL_EXIT: Acute danger — approaching liquidation, catastrophic structure break, runaway adverse move.
+- SOFT_EXIT: Position is in profit but market flipped against it — get out with the win instead of managing further.
 
 FOR REPLACE_GRID — provide structural ZONE ANCHORS (not exact order prices):
 - "dca_zones": Price levels where you see meaningful demand (LONG) or supply (SHORT) concentration.
@@ -178,7 +179,7 @@ Be specific in your reason: cite ATR context, RSI state, swing levels, and order
     schema = {
         "type": "OBJECT",
         "properties": {
-            "action":    {"type": "STRING", "enum": ["HOLD", "REPLACE_GRID", "CRITICAL_EXIT"]},
+                "action":    {"type": "STRING", "enum": ["HOLD", "REPLACE_GRID", "CRITICAL_EXIT", "SOFT_EXIT"]},
             "dca_zones": {
                 "type":  "ARRAY",
                 "items": {"type": "NUMBER"},
@@ -721,7 +722,7 @@ def execute_strategy():
     print(f"   TP zone anchors:  {tp_zones}")
 
     # ── Execute risk actions ──────────────────────────────────────────────────
-    if action == "CRITICAL_EXIT":
+    if action in ("CRITICAL_EXIT", "SOFT_EXIT"):
         execute_critical_exit(symbol, total_active_qty, side, position_idx, reason)
         return
 
