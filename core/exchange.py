@@ -336,6 +336,52 @@ def cancel_other_coin_orders(symbol):
     print(f"    🏁  Cleanup complete — {cancelled} cancelled, {failed} failed.")
 
 
+def cancel_all_open_orders():
+    """
+    Cancels ALL open orders on every coin. Used when flat (no positions):
+    any live order is stale by definition — leftover entries or orphaned
+    DCA/TP orders from a closed position.
+    Returns (cancelled, failed) counts.
+    """
+    print(f"\n🧹  Flat-state sweep — checking for stale open orders …")
+    try:
+        response   = _session.get_open_orders(category="linear", settleCoin="USDT")
+        all_orders = response.get("result", {}).get("list", [])
+    except Exception as e:
+        print(f"    ⚠️  Could not fetch open orders: {e}")
+        return 0, 0
+
+    if not all_orders:
+        print(f"    ✅  No open orders. Nothing to sweep.")
+        return 0, 0
+
+    symbols = sorted(set(o.get("symbol", "?") for o in all_orders))
+    print(f"    ⚠️  Found {len(all_orders)} stale order(s) on: {', '.join(symbols)} — cancelling all …")
+
+    cancelled, failed = 0, 0
+    for order in all_orders:
+        try:
+            _session.cancel_order(category="linear", symbol=order["symbol"], orderId=order["orderId"])
+            print(f"       ✅  Cancelled order {order['orderId']} on {order['symbol']}")
+            cancelled += 1
+        except Exception as e:
+            print(f"       ❌  Failed to cancel order {order['orderId']} on {order.get('symbol')}: {e}")
+            failed += 1
+
+    print(f"    🏁  Sweep complete — {cancelled} cancelled, {failed} failed.")
+    return cancelled, failed
+
+
+def count_open_orders():
+    """Returns the total number of open linear orders (all symbols). 0 on error."""
+    try:
+        response = _session.get_open_orders(category="linear", settleCoin="USDT")
+        return len(response.get("result", {}).get("list", []))
+    except Exception as e:
+        print(f"    ⚠️  Could not count open orders: {e}")
+        return -1
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # SIZING HELPERS
 # ═══════════════════════════════════════════════════════════════════════════════

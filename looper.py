@@ -1,10 +1,17 @@
 """
 looper.py — Autonomous trading loop
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 Every 5 minutes:
-  - No position  → run full SGSO flow (screener → Gemini → order).
+  - No position  → sweep stale orders on all coins, then run full SGSO flow
+                   (screener → Gemini → order) on even ticks.
   - Position exists → run PM only if 15 minutes have passed since last PM run,
                       otherwise just wait for the next 5-minute tick.
+  - Weekend pause (Sat/Sun UTC, flat, verified zero orders) → hibernate
+    until Monday 00:00 UTC instead of poking Bybit. A live position keeps
+    normal 5-min checks + 15-min PM all weekend.
+
+Timing is wall-clock aligned: sleeps until the next exact tick so cycles
+don't drift even if work takes variable time.
 
 Timing is wall-clock aligned: sleeps until the next exact tick so cycles
 don't drift even if work takes variable time.
@@ -17,7 +24,7 @@ Stop:
 
 import time
 import traceback
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import config
 from core import exchange, screener
@@ -38,6 +45,15 @@ def now():
 def is_weekend_utc():
     """Returns True on Saturday (5) or Sunday (6) UTC."""
     return datetime.now(timezone.utc).weekday() >= 5
+
+
+def seconds_until_monday_utc():
+    """Seconds from now until next Monday 00:00 UTC (weekend hibernation)."""
+    now_dt     = datetime.now(timezone.utc)
+    days_ahead = (7 - now_dt.weekday()) % 7 or 7
+    next_mon   = (now_dt + timedelta(days=days_ahead)).replace(
+        hour=0, minute=0, second=0, microsecond=0)
+    return max(0.0, (next_mon - now_dt).total_seconds())
 
 
 def sleep_until_next_tick(interval_seconds):
@@ -148,15 +164,35 @@ def main():
                     print(f"    ⏸️   Position held — PM not due yet "
                           f"({remaining:.0f}s until next PM run).")
             else:
-                tick_index = int(time.time()) // CHECK_INTERVAL_SECONDS
-                if tick_index % 2 == 1:
-                    print(f"    ⏳  SGSO runs every 10 min — entry check on next even tick, waiting.")
-                else:
-                    weekend_off = not getattr(config, "WEEKEND_TRADING_ENABLED", False)
-                    if weekend_off and is_weekend_utc():
-                        print(f"    ⏸️  Weekend pause — skipping SGSO (PM still active if position opens).")
+                weekend_off = not getattr(config, "WEEKEND_TRADING_ENABLED", False)
+                if weekend_off and is_weekend_utc():
+                    # Weekend hibernation: sweep stale orders, verify clean, sleep till Monday.
+                    # Safe because with zero live orders no position can open while asleep.
+                    # PM stays out of it — there is nothing to manage.
+                    print(f"    😴  Weekend pause + flat — sweeping stale orders, then hibernating.")
+                    exchange.cancel_all_open_orders()
+                    remaining = exchange.count_open_orders()
+                    if remaining == 0:
+                        wait = seconds_until_monday_utc()
+                        print(f"    ✅  Account clean (0 positions, 0 orders) — "
+                              f"sleeping {wait / 3600:.1f}h till Monday 00:00 UTC.")
+                        print(f"    (Service restart interrupts sleep immediately.)")
+                        deadline = time.time() + wait
+                        while time.time() < deadline:
+                            time.sleep(min(3600, deadline - time.time()))
+                        print(f"    🌅  Weekend over — resuming normal loop.")
                     else:
-                        print(f"    ✅  No active positions — running SGSO.")
+                        print(f"    ⚠️  {remaining} order(s) still live — NOT sleeping, keeping 5-min watch.")
+                else:
+                    tick_index = int(time.time()) // CHECK_INTERVAL_SECONDS
+                    if tick_index % 2 == 1:
+                        print(f"    ⏳  SGSO runs every 10 min — entry check on next even tick, waiting.")
+                    else:
+                        # Flat-state sweep first: any live order is stale (SGSO outcome
+                        # independent — sweep runs whether a new entry follows or not).
+                        # Fresh entries placed below get a full ~10-min fill window.
+                        print(f"    ✅  No active positions — sweeping stale orders, then running SGSO.")
+                        exchange.cancel_all_open_orders()
                         run_sgso()
 
         except Exception as e:
