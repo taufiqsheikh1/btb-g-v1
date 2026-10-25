@@ -6,11 +6,10 @@ real-time risk evaluations, and dynamically manages a matched safety DCA entry l
 with natively attached partial TP limits.
 
 GEMINI / PYTHON DIVISION OF LABOUR:
-  Gemini decides:   HOLD / REPLACE_GRID / CRITICAL_EXIT / SOFT_EXIT / CUT_LOSS
+  Gemini decides:   HOLD / REPLACE_GRID / CRITICAL_EXIT
                     Structural zone anchors (price references) for DCA tiers
                     Structural TP zone anchors for each tier
                     Whether current TPs are stale
-  Python supplies:  Danger score (0-14) + per-factor breakdown + trade-cycle ledger
   Python handles:   ALL price validation and clamping
                     ATR spacing enforcement between tiers
                     Direction guards (DCA below mark for LONG, above for SHORT)
@@ -44,21 +43,6 @@ MAX_TOTAL_ALLOCATION_USD = 25.0   # Absolute guardrail to prevent runaway exposu
 TP_RECALIBRATE_INTERVAL  = 1800   # Seconds between TP recalibrations (30 min)
 TP_MIN_UNITS             = 2      # Minimum filled units before TP management activates
 MIN_TP_PROFIT_ATR        = 0.3    # Minimum TP distance from DCA entry in ATR units
-CYCLE_HISTORY_MAX        = 20     # Finished trade cycles kept in pm_state.json
-
-# Danger-score band edges (see compute_danger_score). Soft only — every verdict
-# stays available at every score; the bands only change what the prompt justifies.
-DANGER_FAVORABLE_MAX     = 2      # 0-2   → DCA freely
-DANGER_NEUTRAL_MAX       = 5      # 3-5   → DCA with structural justification
-DANGER_STRAINED_MAX      = 8      # 6-8   → adding needs bounce evidence
-                                  # 9+    → critical, adding not justified
-
-DANGER_MAX               = 14     # 4 depth + 3 rebuilds + 2 RSI + 2 structure + 2 exposure + 1 regime
-
-# Exit gate — CUT_LOSS requires PROLONGED reversal evidence, not a single bad tick.
-# Without this the bot degenerates into a stop-loss system, which it must not be.
-REVERSAL_MIN_AUDITS      = 3      # consecutive adverse 15-min audits (≈45 min)
-REVERSAL_MIN_ATR         = 1.0    # price must be at least this far past entry, in ATR
 
 
 # ── LOGGING ───────────────────────────────────────────────────────────────────
@@ -112,19 +96,15 @@ def load_trade_leverage(config_leverage):
     return original_leverage, order_size_usd
 
 
-# ── PM STATE (last_tp_run + trade-cycle ledger) ──────────────────────────────
+# ── PM STATE (persists last_tp_run across restarts) ──────────────────────────
 
 def load_pm_state():
     """Loads persistent PM state from logs/pm_state.json. Returns defaults if missing."""
     try:
         with open(PM_STATE) as f:
-            state = json.load(f)
+            return json.load(f)
     except (FileNotFoundError, json.JSONDecodeError):
-        state = {}
-    state.setdefault("last_tp_run", 0)
-    state.setdefault("current_cycle", None)
-    state.setdefault("cycle_history", [])
-    return state
+        return {"last_tp_run": 0}
 
 
 def save_pm_state(state):
@@ -133,287 +113,12 @@ def save_pm_state(state):
         json.dump(state, f, indent=2)
 
 
-def _utc_now_iso():
-    return datetime.now(timezone.utc).isoformat()
-
-
-def _load_entry_thesis():
-    """Best-effort thesis text from the entry decision artifact."""
-    try:
-        with open(GEMINI_DECISION) as f:
-            return str(json.load(f).get("reason") or json.load(f).get("thesis") or "")[:400]
-    except Exception:
-        return ""
-
-
-def start_or_load_cycle(state, symbol, side, entry_price, leverage, margin):
-    """
-    Returns the ledger entry for the currently open trade.
-    Reuses an existing cycle for the same symbol/side (survives restarts);
-    archives a stale cycle from a different trade as SUPERSEDED.
-    """
-    cyc = state.get("current_cycle")
-    if cyc and cyc.get("symbol") == symbol and cyc.get("side") == side:
-        if cyc.get("status") == "POSITION_CLOSED":
-            cyc["status"] = "OPEN"  # position reappeared (e.g. partial-close artifact)
-        return cyc
-
-    if cyc:
-        print(f"   📕 Archiving stale cycle for {cyc.get('symbol')} {cyc.get('side')} (superseded).")
-        _archive_cycle(state, cyc, "SUPERSEDED")
-
-    soc = time.time()
-    cyc = {
-        "id":            datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"),
-        "symbol":        symbol,
-        "side":          side,
-        "entry_price":   entry_price,
-        "leverage":      leverage,
-        "margin":        round(margin, 4),
-        "opened_at":     _utc_now_iso(),
-        "thesis":        _load_entry_thesis(),
-        "reconstructed": False,
-        "status":        "OPEN",
-        "exit_requested": None,
-        "audits":        [],
-    }
-    state["current_cycle"] = cyc
-    print(f"   📗 New trade cycle opened: {symbol} {side} @ {entry_price} ({leverage}x)")
-    return cyc
-
-
-def append_audit(state, cyc, verdict, pnl_pct, mark_price, size):
-    """Records one PM audit in the cycle ledger."""
-    cyc["audits"].append({
-        "t":        _utc_now_iso(),
-        "verdict":  verdict,
-        "pnl_pct":  round(pnl_pct, 2),
-        "mark":     mark_price,
-        "size":     size,
-    })
-    if verdict in ("CUT_LOSS", "CRITICAL_EXIT", "SOFT_EXIT"):
-        cyc["exit_requested"] = verdict
-    state["current_cycle"] = cyc
-
-
-def _archive_cycle(state, cyc, exit_cause):
-    """Moves a finished cycle into bounded history and clears the active slot."""
-    cyc["status"]      = "CLOSED"
-    cyc["closed_at"]   = _utc_now_iso()
-    cyc["exit_cause"]  = exit_cause
-    cyc["final_pnl_pct"] = cyc["audits"][-1]["pnl_pct"] if cyc.get("audits") else None
-    history = state.setdefault("cycle_history", [])
-    history.append(cyc)
-    state["cycle_history"] = history[-CYCLE_HISTORY_MAX:]
-    state["current_cycle"] = None
-
-
-def reconcile_cycle():
-    """
-    Called by the looper whenever the account is flat. Finishes the ledger entry:
-      - position gone            → POSITION_CLOSED (exit cause inferred)
-      - position gone + 0 orders → CLOSED, moved to history
-    Never closes a cycle while any order is still live.
-    """
-    state = load_pm_state()
-    cyc   = state.get("current_cycle")
-    if not cyc:
-        return
-
-    if cyc.get("status") == "OPEN":
-        cyc["status"] = "POSITION_CLOSED"
-        cyc["position_closed_at"] = _utc_now_iso()
-        if not cyc.get("exit_requested"):
-            # Vanished via TP fills or an external close — infer from size trend.
-            cyc["exit_cause"] = "TP_COMPLETED_OR_EXTERNAL"
-        print(f"   📕 Trade cycle {cyc['symbol']} {cyc['side']} — position closed "
-              f"({cyc.get('exit_cause') or cyc.get('exit_requested')}); awaiting clean sweep.")
-
-    remaining = exchange.count_open_orders()
-    if remaining == 0:
-        cause = cyc.get("exit_requested") or cyc.get("exit_cause") or "UNKNOWN"
-        _archive_cycle(state, cyc, cause)
-        print(f"   📗 Trade cycle archived: {cause} | final PnL {cyc.get('final_pnl_pct')}%")
-    elif remaining > 0:
-        print(f"   ⏳ {remaining} order(s) still live — trade cycle stays half-open until swept.")
-
-    save_pm_state(state)
-
-
-# ── DANGER SCORING (the risk spectrum) ────────────────────────────────────────
-
-def _consecutive_worsening_rebuilds(cyc):
-    """Trailing run of REPLACE_GRID verdicts where PnL got worse each time."""
-    audits = cyc.get("audits", [])
-    run, prev_pnl = 0, None
-    for a in reversed(audits):
-        pnl = a.get("pnl_pct", 0.0)
-        if a.get("verdict") != "REPLACE_GRID":
-            break
-        if prev_pnl is not None and pnl <= prev_pnl:
-            break
-        run += 1
-        prev_pnl = pnl
-    return run
-
-
-def compute_danger_score(pnl_pct, cyc, side, entry_price, mark_price, rsi_15m,
-                         atr_15m, position_notional_usd, balance, regime):
-    """
-    Deterministic 0-14 risk score. Higher = the position is further from the
-    mean-reversion premise that justifies DCAing. Python computes it; Gemini reads
-    it and decides. Never forces an action.
-    Print + prompt only — no thresholds gate execution here.
-    """
-    loss_pct = max(0.0, -pnl_pct)
-    if loss_pct >= 200:   depth = 4
-    elif loss_pct >= 150: depth = 3
-    elif loss_pct >= 100: depth = 2
-    elif loss_pct >= 50:  depth = 1
-    else:                 depth = 0
-
-    rebuilds_raw = _consecutive_worsening_rebuilds(cyc)
-    rebuilds = 3 if rebuilds_raw >= 3 else rebuilds_raw
-
-    rsi = 0
-    if rsi_15m is not None:
-        if side == "Sell":
-            rsi = 2 if rsi_15m >= 68 else (1 if rsi_15m >= 60 else 0)
-        else:
-            rsi = 2 if rsi_15m <= 32 else (1 if rsi_15m <= 40 else 0)
-
-    adverse_move = 0
-    if atr_15m and atr_15m > 0 and entry_price > 0:
-        atr_dist = (mark_price - entry_price) / atr_15m if side == "Sell" \
-                   else (entry_price - mark_price) / atr_15m
-        if atr_dist >= 2.0:   adverse_move = 2
-        elif atr_dist >= 1.0: adverse_move = 1
-
-    exposure = 0
-    if balance and balance > 0:
-        ratio = position_notional_usd / balance
-        exposure = 2 if ratio >= 4.0 else (1 if ratio >= 2.0 else 0)
-
-    regime_txt = str(regime or "").upper()
-    regime_pts = 0
-    if ("BULL" in regime_txt and side == "Sell") or ("BEAR" in regime_txt and side == "Buy"):
-        regime_pts = 1
-
-    total = depth + rebuilds + rsi + adverse_move + exposure + regime_pts
-    breakdown = (f"depth {depth}, rebuilds {rebuilds} (raw {rebuilds_raw}), rsi {rsi}, "
-                 f"adverse_move {adverse_move}, exposure {exposure}, regime {regime_pts}")
-
-    if total <= DANGER_FAVORABLE_MAX:
-        band = "FAVORABLE — DCAing and holding are both well justified."
-    elif total <= DANGER_NEUTRAL_MAX:
-        band = "NEUTRAL — adding still allowed, but only with genuine structural justification."
-    elif total <= DANGER_STRAINED_MAX:
-        band = ("STRAINED — adding requires evidence of a bounce (RSI turning back in your "
-                "favour, price reclaiming the level, book flipping). Price merely having "
-                "moved is NOT evidence. Otherwise CUT_LOSS.")
-    else:
-        band = ("CRITICAL — adding is not justified. Manage the existing grid and let the "
-                "take-profits work; exit only on CONFIRMED reversal evidence or acute "
-                "liquidation danger.")
-
-    return total, band, breakdown
-
-
-def compute_reversal_evidence(cyc, side, entry_price, mark_price, atr_15m,
-                              rsi_15m, regime):
-    """
-    Decides whether the market has PROLONGED evidence of reversing against us —
-    the only condition that may justify CUT_LOSS.
-
-    Three independent conditions:
-      1. persistence — adverse price on N consecutive audits (default 3 ≈ 45 min)
-      2. depth       — price at least REVERSAL_MIN_ATR past entry (not noise)
-      3. momentum    — RSI pinned against us, or BTC regime opposing
-
-    Returns (level, detail) where level is CONFIRMED / WEAK / NONE.
-    A single adverse tick can never reach CONFIRMED.
-    """
-    audits = cyc.get("audits", []) or []
-
-    def adverse(price):
-        if price is None:
-            return False
-        return price > entry_price if side == "Sell" else price < entry_price
-
-    persistent = 1 if adverse(mark_price) else 0
-    for a in reversed(audits):
-        if adverse(a.get("mark")):
-            persistent += 1
-        else:
-            break
-
-    depth_atr = 0.0
-    if atr_15m and atr_15m > 0:
-        depth_atr = ((mark_price - entry_price) / atr_15m) if side == "Sell" \
-                    else ((entry_price - mark_price) / atr_15m)
-    depth_atr = max(0.0, depth_atr)
-
-    mom_rsi = False
-    if rsi_15m is not None:
-        mom_rsi = (rsi_15m >= 60) if side == "Sell" else (rsi_15m <= 40)
-
-    regime_txt = str(regime or "").upper()
-    mom_regime = ("BULL" in regime_txt and side == "Sell") or ("BEAR" in regime_txt and side == "Buy")
-    momentum_ok = mom_rsi or mom_regime
-
-    persistence_ok = persistent >= REVERSAL_MIN_AUDITS
-    depth_ok       = depth_atr >= REVERSAL_MIN_ATR
-
-    conditions_met = sum([persistence_ok, depth_ok, momentum_ok])
-    if conditions_met == 3:
-        level = "CONFIRMED"
-    elif conditions_met == 2:
-        level = "WEAK"
-    else:
-        level = "NONE"
-
-    detail = (f"adverse audits in a row: {persistent}/{REVERSAL_MIN_AUDITS} | "
-              f"distance past entry: {depth_atr:.2f} ATR (min {REVERSAL_MIN_ATR}) | "
-              f"momentum against: RSI {'yes' if mom_rsi else 'no'}, "
-              f"regime {'yes' if mom_regime else 'no'}")
-    return level, detail
-
-
-def _trade_outcome_hint(pnl_pct):
-    """Reminds the model what the trade is for: letting TPs collect, not bleeding out."""
-    if pnl_pct > 0:
-        return "Position is currently in PROFIT — protect it with SOFT_EXIT only if the move is flipping."
-    return "Position is currently at a loss — this alone is NOT a reason to exit."
-
-
-def _cycle_summary(cyc, danger_total, band):
-    """Compact ledger view injected into the Gemini prompt."""
-    if not cyc:
-        return "No ledger entry (new position)."
-
-    audits = cyc.get("audits", [])
-    path   = " → ".join(f"{a['pnl_pct']:.0f}%" for a in audits[-6:]) or "none yet"
-    last   = audits[-1] if audits else None
-    last_t = datetime.fromisoformat(last["t"]).strftime("%H:%M UTC") if last else "—"
-    rebuilds = _consecutive_worsening_rebuilds(cyc)
-
-    return (
-        f"{cyc['symbol']} {('LONG' if cyc['side'] == 'Buy' else 'SHORT')} @ {cyc['entry_price']} | "
-        f"{cyc['leverage']}x | opened {datetime.fromisoformat(cyc['opened_at']).strftime('%Y-%m-%d %H:%M UTC')}\n"
-        f"- Audits so far: {len(audits)} | PnL path: {path}\n"
-        f"- Last verdict: {last['verdict'] if last else 'none'} ({last_t})\n"
-        f"- Consecutive REPLACEs with worsening PnL: {rebuilds}\n"
-        f"- Danger score: {danger_total}/{DANGER_MAX} — {band}"
-    )
-
-
 # ── GEMINI CONSULTATIONS ──────────────────────────────────────────────────────
 
 def consult_gemini_grid(symbol, side, total_active_qty, unit_qty, active_units_count,
                         entry_price, mark_price, original_leverage, unrealized_pnl, pnl_pct,
                         open_dca_orders, atr_15m, rsi_15m, highs, lows, bid_ratio,
-                        balance_info, order_size_usd, btc, cycle_summary,
-                        reversal_level, reversal_detail, cut_loss_allowed):
+                        balance_info, order_size_usd, btc):
     """
     Tactical consultation with Gemini Autonomous Grid Engine.
 
@@ -435,7 +140,6 @@ ACTIVE POSITION STATE:
 - Unrealized PnL: {unrealized_pnl} USDT ({pnl_pct:.2f}% on margin)
 - Existing open DCA orders: {len(open_dca_orders)} tiers
 - Available balance: {balance_info['available_balance']} USDT
-- {_trade_outcome_hint(pnl_pct)}
 
 BTC MACRO REGIME:
 - Regime: {btc['regime']} | Price: ${btc['btc_price']} | RSI 1h: {btc['rsi_1h']} | ADX 1h: {btc['adx_1h']}
@@ -448,44 +152,10 @@ MARKET CONTEXT:
 - Recent Swing Lows (support): {lows}
 - Orderbook Bid/Ask Depth Ratio: {bid_ratio:.2f} (>0.5 = bid-heavy, <0.5 = ask-heavy)
 
-TRADE CYCLE LEDGER (this trade, entry → now):
-{cycle_summary}
-
-REVERSAL EVIDENCE (computed from the ledger by Python):
-- Level: {reversal_level}
-- {reversal_detail}
-- CUT_LOSS is currently {"PERMITTED" if cut_loss_allowed else "NOT PERMITTED"} for this audit.
-
-RISK SPECTRUM — STRATEGY PHILOSOPHY:
-This strategy deliberately avoids stop-losses by DCAing in small portions. That premise
-only holds while the mean-reversion thesis is intact. The danger score measures how far
-the trade has drifted from that premise, and every point removes justification for
-adding depth.
-
-- DCAing is the preferred recovery tool at FAVORABLE/NEUTRAL scores.
-- At STRAINED (6+), adding requires evidence of a bounce — RSI turning back in your
-  favour, price reclaiming a level, orderbook flipping. Price merely having moved in
-  your favour is NOT bounce evidence.
-- At CRITICAL (9+), adding is not justified. Manage the existing grid and let the
-  take-profits work — do NOT exit merely because the score is high.
-- The danger score is NOT an exit trigger. It only withholds permission to add.
-- A position being at a loss is NOT a reason to exit. This system exists to recover
-  through small DCA portions, not to collect stop-losses.
-- Repeated REPLACEs that made PnL worse are a warning, not proof of reversal. Only
-  PROLONGED reversal evidence may justify an exit.
-
 DECISION LOGIC:
-- HOLD: Grid appropriately placed. No recalibration needed. Prefer this when unsure.
+- HOLD: Grid appropriately placed. No recalibration needed.
 - REPLACE_GRID: Grid stale, misaligned, or price moved enough that levels are no longer meaningful.
-- CRITICAL_EXIT: Acute danger only — liquidation imminent, catastrophic structure break,
-  runaway adverse move. Rare.
-- SOFT_EXIT: Position is in PROFIT but the market flipped against it — take the win.
-  Never use this on a losing position.
-- CUT_LOSS: Exit at a controlled loss. ONLY permitted when REVERSAL EVIDENCE = CONFIRMED,
-  meaning the market has shown a prolonged, structurally confirmed reversal against this
-  position (multiple consecutive adverse audits + real ATR displacement + momentum
-  against). One bad tick, one adverse candle, or a small drawdown does NOT qualify.
-  If CUT_LOSS is NOT PERMITTED, do not choose it — use HOLD or REPLACE_GRID instead.
+- CRITICAL_EXIT: Acute danger — approaching liquidation, catastrophic structure break, runaway adverse move.
 
 FOR REPLACE_GRID — provide structural ZONE ANCHORS (not exact order prices):
 - "dca_zones": Price levels where you see meaningful demand (LONG) or supply (SHORT) concentration.
@@ -505,14 +175,10 @@ Be specific in your reason: cite ATR context, RSI state, swing levels, and order
         "zone identification and structural judgment are your only tasks."
     )
 
-    allowed_actions = ["HOLD", "REPLACE_GRID", "CRITICAL_EXIT", "SOFT_EXIT"]
-    if cut_loss_allowed:
-        allowed_actions.append("CUT_LOSS")
-
     schema = {
         "type": "OBJECT",
         "properties": {
-                "action":    {"type": "STRING", "enum": allowed_actions},
+            "action":    {"type": "STRING", "enum": ["HOLD", "REPLACE_GRID", "CRITICAL_EXIT"]},
             "dca_zones": {
                 "type":  "ARRAY",
                 "items": {"type": "NUMBER"},
@@ -1037,49 +703,17 @@ def execute_strategy():
         btc = {"regime": "UNKNOWN", "btc_price": 0, "rsi_1h": None, "adx_1h": "N/A",
                "ema20_1h": "N/A", "ema50_1h": "N/A", "ema20_4h": "N/A", "ema50_4h": "N/A"}
 
-    # ── Trade-cycle ledger ────────────────────────────────────────────────────
-    cycle = start_or_load_cycle(pm_state, symbol, side, entry_price,
-                                original_leverage, margin)
-
-    # ── Danger score (the risk spectrum) ──────────────────────────────────────
-    danger_total, danger_band, danger_breakdown = compute_danger_score(
-        pnl_pct, cycle, side, entry_price, mark_price, rsi_15m,
-        atr_15m, size * mark_price, balance_info.get("total_wallet_balance"),
-        btc.get("regime"),
-    )
-    print(f"   🌡️  DANGER {danger_total}/{DANGER_MAX} [{danger_breakdown}]")
-    cycle_summary = _cycle_summary(cycle, danger_total, danger_band)
-
-    # ── Reversal evidence gate (only this may justify CUT_LOSS) ───────────────
-    reversal_level, reversal_detail = compute_reversal_evidence(
-        cycle, side, entry_price, mark_price, atr_15m, rsi_15m, btc.get("regime"),
-    )
-    cut_loss_allowed = (reversal_level == "CONFIRMED")
-    print(f"   🔁  REVERSAL EVIDENCE: {reversal_level} [{reversal_detail}]")
-
     # ── Consult Gemini grid engine ────────────────────────────────────────────
     decision  = consult_gemini_grid(
         symbol, side, total_active_qty, unit_qty, active_units_count,
         entry_price, mark_price, original_leverage, unrealized_pnl, pnl_pct,
         open_dca_orders, atr_15m, rsi_15m, highs, lows, bid_ratio,
-        balance_info, order_size_usd, btc, cycle_summary,
-        reversal_level, reversal_detail, cut_loss_allowed,
+        balance_info, order_size_usd, btc,
     )
     action    = decision.get("action", "HOLD")
     dca_zones = decision.get("dca_zones", [])
     tp_zones  = decision.get("tp_zones", [])
     reason    = decision.get("reason", "No structural adjustments required.")
-
-    # ── Guardrails: no exit on noise, no SOFT_EXIT on a loser ─────────────────
-    if action == "CUT_LOSS" and not cut_loss_allowed:
-        print(f"   🛡️  CUT_LOSS rejected — reversal evidence {reversal_level} "
-              f"(requires CONFIRMED). Holding instead.")
-        action = "HOLD"
-        reason = f"[downgraded CUT_LOSS → HOLD: {reversal_level} reversal evidence] " + reason
-    elif action == "SOFT_EXIT" and pnl_pct <= 0:
-        print(f"   🛡️  SOFT_EXIT rejected — position is not in profit ({pnl_pct:.2f}%).")
-        action = "HOLD"
-        reason = f"[downgraded SOFT_EXIT → HOLD: position at a loss] " + reason
 
     print(f"\n🧠 RISK SENTINEL VERDICT: [{action}]")
     print(f"   Reason: {reason}")
@@ -1087,9 +721,7 @@ def execute_strategy():
     print(f"   TP zone anchors:  {tp_zones}")
 
     # ── Execute risk actions ──────────────────────────────────────────────────
-    if action in ("CRITICAL_EXIT", "SOFT_EXIT", "CUT_LOSS"):
-        append_audit(pm_state, cycle, action, pnl_pct, mark_price, total_active_qty)
-        save_pm_state(pm_state)
+    if action == "CRITICAL_EXIT":
         execute_critical_exit(symbol, total_active_qty, side, position_idx, reason)
         return
 
@@ -1099,9 +731,6 @@ def execute_strategy():
             order_size_usd, original_leverage, mark_price, atr_15m,
             min_qty, qty_step, tick_size,
         )
-
-    append_audit(pm_state, cycle, action, pnl_pct, mark_price, total_active_qty)
-    save_pm_state(pm_state)
 
     # ── 30-min TP recalibration ────────────────────────────────────────────────
     now_ts                = time.time()

@@ -171,7 +171,6 @@ def main():
                     # PM stays out of it — there is nothing to manage.
                     print(f"    😴  Weekend pause + flat — sweeping stale orders, then hibernating.")
                     exchange.cancel_all_open_orders()
-                    pm.reconcile_cycle()
                     remaining = exchange.count_open_orders()
                     if remaining == 0:
                         wait = seconds_until_monday_utc()
@@ -194,7 +193,6 @@ def main():
                         # Fresh entries placed below get a full ~10-min fill window.
                         print(f"    ✅  No active positions — sweeping stale orders, then running SGSO.")
                         exchange.cancel_all_open_orders()
-                        pm.reconcile_cycle()
                         run_sgso()
 
         except Exception as e:
