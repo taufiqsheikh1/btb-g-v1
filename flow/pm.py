@@ -55,6 +55,11 @@ DANGER_STRAINED_MAX      = 8      # 6-8   → adding needs bounce evidence
 
 DANGER_MAX               = 14     # 4 depth + 3 rebuilds + 2 RSI + 2 structure + 2 exposure + 1 regime
 
+# Exit gate — CUT_LOSS requires PROLONGED reversal evidence, not a single bad tick.
+# Without this the bot degenerates into a stop-loss system, which it must not be.
+REVERSAL_MIN_AUDITS      = 3      # consecutive adverse 15-min audits (≈45 min)
+REVERSAL_MIN_ATR         = 1.0    # price must be at least this far past entry, in ATR
+
 
 # ── LOGGING ───────────────────────────────────────────────────────────────────
 
@@ -307,10 +312,78 @@ def compute_danger_score(pnl_pct, cyc, side, entry_price, mark_price, rsi_15m,
                 "favour, price reclaiming the level, book flipping). Price merely having "
                 "moved is NOT evidence. Otherwise CUT_LOSS.")
     else:
-        band = ("CRITICAL — adding is not justified. Exit: CUT_LOSS for a controlled loss, "
-                "CRITICAL_EXIT if the move is violent or liquidation is near.")
+        band = ("CRITICAL — adding is not justified. Manage the existing grid and let the "
+                "take-profits work; exit only on CONFIRMED reversal evidence or acute "
+                "liquidation danger.")
 
     return total, band, breakdown
+
+
+def compute_reversal_evidence(cyc, side, entry_price, mark_price, atr_15m,
+                              rsi_15m, regime):
+    """
+    Decides whether the market has PROLONGED evidence of reversing against us —
+    the only condition that may justify CUT_LOSS.
+
+    Three independent conditions:
+      1. persistence — adverse price on N consecutive audits (default 3 ≈ 45 min)
+      2. depth       — price at least REVERSAL_MIN_ATR past entry (not noise)
+      3. momentum    — RSI pinned against us, or BTC regime opposing
+
+    Returns (level, detail) where level is CONFIRMED / WEAK / NONE.
+    A single adverse tick can never reach CONFIRMED.
+    """
+    audits = cyc.get("audits", []) or []
+
+    def adverse(price):
+        if price is None:
+            return False
+        return price > entry_price if side == "Sell" else price < entry_price
+
+    persistent = 1 if adverse(mark_price) else 0
+    for a in reversed(audits):
+        if adverse(a.get("mark")):
+            persistent += 1
+        else:
+            break
+
+    depth_atr = 0.0
+    if atr_15m and atr_15m > 0:
+        depth_atr = ((mark_price - entry_price) / atr_15m) if side == "Sell" \
+                    else ((entry_price - mark_price) / atr_15m)
+    depth_atr = max(0.0, depth_atr)
+
+    mom_rsi = False
+    if rsi_15m is not None:
+        mom_rsi = (rsi_15m >= 60) if side == "Sell" else (rsi_15m <= 40)
+
+    regime_txt = str(regime or "").upper()
+    mom_regime = ("BULL" in regime_txt and side == "Sell") or ("BEAR" in regime_txt and side == "Buy")
+    momentum_ok = mom_rsi or mom_regime
+
+    persistence_ok = persistent >= REVERSAL_MIN_AUDITS
+    depth_ok       = depth_atr >= REVERSAL_MIN_ATR
+
+    conditions_met = sum([persistence_ok, depth_ok, momentum_ok])
+    if conditions_met == 3:
+        level = "CONFIRMED"
+    elif conditions_met == 2:
+        level = "WEAK"
+    else:
+        level = "NONE"
+
+    detail = (f"adverse audits in a row: {persistent}/{REVERSAL_MIN_AUDITS} | "
+              f"distance past entry: {depth_atr:.2f} ATR (min {REVERSAL_MIN_ATR}) | "
+              f"momentum against: RSI {'yes' if mom_rsi else 'no'}, "
+              f"regime {'yes' if mom_regime else 'no'}")
+    return level, detail
+
+
+def _trade_outcome_hint(pnl_pct):
+    """Reminds the model what the trade is for: letting TPs collect, not bleeding out."""
+    if pnl_pct > 0:
+        return "Position is currently in PROFIT — protect it with SOFT_EXIT only if the move is flipping."
+    return "Position is currently at a loss — this alone is NOT a reason to exit."
 
 
 def _cycle_summary(cyc, danger_total, band):
@@ -339,7 +412,8 @@ def _cycle_summary(cyc, danger_total, band):
 def consult_gemini_grid(symbol, side, total_active_qty, unit_qty, active_units_count,
                         entry_price, mark_price, original_leverage, unrealized_pnl, pnl_pct,
                         open_dca_orders, atr_15m, rsi_15m, highs, lows, bid_ratio,
-                        balance_info, order_size_usd, btc, cycle_summary):
+                        balance_info, order_size_usd, btc, cycle_summary,
+                        reversal_level, reversal_detail, cut_loss_allowed):
     """
     Tactical consultation with Gemini Autonomous Grid Engine.
 
@@ -361,6 +435,7 @@ ACTIVE POSITION STATE:
 - Unrealized PnL: {unrealized_pnl} USDT ({pnl_pct:.2f}% on margin)
 - Existing open DCA orders: {len(open_dca_orders)} tiers
 - Available balance: {balance_info['available_balance']} USDT
+- {_trade_outcome_hint(pnl_pct)}
 
 BTC MACRO REGIME:
 - Regime: {btc['regime']} | Price: ${btc['btc_price']} | RSI 1h: {btc['rsi_1h']} | ADX 1h: {btc['adx_1h']}
@@ -376,29 +451,41 @@ MARKET CONTEXT:
 TRADE CYCLE LEDGER (this trade, entry → now):
 {cycle_summary}
 
+REVERSAL EVIDENCE (computed from the ledger by Python):
+- Level: {reversal_level}
+- {reversal_detail}
+- CUT_LOSS is currently {"PERMITTED" if cut_loss_allowed else "NOT PERMITTED"} for this audit.
+
 RISK SPECTRUM — STRATEGY PHILOSOPHY:
 This strategy deliberately avoids stop-losses by DCAing in small portions. That premise
 only holds while the mean-reversion thesis is intact. The danger score measures how far
-the trade has drifted from that premise, and every point removed justification for
-adding depth while adding justification for exiting.
+the trade has drifted from that premise, and every point removes justification for
+adding depth.
 
 - DCAing is the preferred recovery tool at FAVORABLE/NEUTRAL scores.
 - At STRAINED (6+), adding requires evidence of a bounce — RSI turning back in your
   favour, price reclaiming a level, orderbook flipping. Price merely having moved in
   your favour is NOT bounce evidence.
-- At CRITICAL (9+), adding is not justified at all.
-- Repeated REPLACEs that made PnL worse are a failed-thesis signal, not a reason to
-  rebuild again just because a new level appeared.
+- At CRITICAL (9+), adding is not justified. Manage the existing grid and let the
+  take-profits work — do NOT exit merely because the score is high.
+- The danger score is NOT an exit trigger. It only withholds permission to add.
+- A position being at a loss is NOT a reason to exit. This system exists to recover
+  through small DCA portions, not to collect stop-losses.
+- Repeated REPLACEs that made PnL worse are a warning, not proof of reversal. Only
+  PROLONGED reversal evidence may justify an exit.
 
 DECISION LOGIC:
-- HOLD: Grid appropriately placed. No recalibration needed.
+- HOLD: Grid appropriately placed. No recalibration needed. Prefer this when unsure.
 - REPLACE_GRID: Grid stale, misaligned, or price moved enough that levels are no longer meaningful.
-- CRITICAL_EXIT: Acute danger — approaching liquidation, catastrophic structure break, runaway adverse move.
-- SOFT_EXIT: Position is in profit but market flipped against it — get out with the win instead of managing further.
-- CUT_LOSS: Thesis is broken and the position is losing. Exit now at a controlled loss
-  rather than rebuilding the grid again. This is the deliberate middle ground between
-  "keep adding" and "emergency liquidation" — use it when the evidence says the
-  recovery premise is dead.
+- CRITICAL_EXIT: Acute danger only — liquidation imminent, catastrophic structure break,
+  runaway adverse move. Rare.
+- SOFT_EXIT: Position is in PROFIT but the market flipped against it — take the win.
+  Never use this on a losing position.
+- CUT_LOSS: Exit at a controlled loss. ONLY permitted when REVERSAL EVIDENCE = CONFIRMED,
+  meaning the market has shown a prolonged, structurally confirmed reversal against this
+  position (multiple consecutive adverse audits + real ATR displacement + momentum
+  against). One bad tick, one adverse candle, or a small drawdown does NOT qualify.
+  If CUT_LOSS is NOT PERMITTED, do not choose it — use HOLD or REPLACE_GRID instead.
 
 FOR REPLACE_GRID — provide structural ZONE ANCHORS (not exact order prices):
 - "dca_zones": Price levels where you see meaningful demand (LONG) or supply (SHORT) concentration.
@@ -418,10 +505,14 @@ Be specific in your reason: cite ATR context, RSI state, swing levels, and order
         "zone identification and structural judgment are your only tasks."
     )
 
+    allowed_actions = ["HOLD", "REPLACE_GRID", "CRITICAL_EXIT", "SOFT_EXIT"]
+    if cut_loss_allowed:
+        allowed_actions.append("CUT_LOSS")
+
     schema = {
         "type": "OBJECT",
         "properties": {
-                "action":    {"type": "STRING", "enum": ["HOLD", "REPLACE_GRID", "CRITICAL_EXIT", "SOFT_EXIT", "CUT_LOSS"]},
+                "action":    {"type": "STRING", "enum": allowed_actions},
             "dca_zones": {
                 "type":  "ARRAY",
                 "items": {"type": "NUMBER"},
@@ -959,17 +1050,36 @@ def execute_strategy():
     print(f"   🌡️  DANGER {danger_total}/{DANGER_MAX} [{danger_breakdown}]")
     cycle_summary = _cycle_summary(cycle, danger_total, danger_band)
 
+    # ── Reversal evidence gate (only this may justify CUT_LOSS) ───────────────
+    reversal_level, reversal_detail = compute_reversal_evidence(
+        cycle, side, entry_price, mark_price, atr_15m, rsi_15m, btc.get("regime"),
+    )
+    cut_loss_allowed = (reversal_level == "CONFIRMED")
+    print(f"   🔁  REVERSAL EVIDENCE: {reversal_level} [{reversal_detail}]")
+
     # ── Consult Gemini grid engine ────────────────────────────────────────────
     decision  = consult_gemini_grid(
         symbol, side, total_active_qty, unit_qty, active_units_count,
         entry_price, mark_price, original_leverage, unrealized_pnl, pnl_pct,
         open_dca_orders, atr_15m, rsi_15m, highs, lows, bid_ratio,
         balance_info, order_size_usd, btc, cycle_summary,
+        reversal_level, reversal_detail, cut_loss_allowed,
     )
     action    = decision.get("action", "HOLD")
     dca_zones = decision.get("dca_zones", [])
     tp_zones  = decision.get("tp_zones", [])
     reason    = decision.get("reason", "No structural adjustments required.")
+
+    # ── Guardrails: no exit on noise, no SOFT_EXIT on a loser ─────────────────
+    if action == "CUT_LOSS" and not cut_loss_allowed:
+        print(f"   🛡️  CUT_LOSS rejected — reversal evidence {reversal_level} "
+              f"(requires CONFIRMED). Holding instead.")
+        action = "HOLD"
+        reason = f"[downgraded CUT_LOSS → HOLD: {reversal_level} reversal evidence] " + reason
+    elif action == "SOFT_EXIT" and pnl_pct <= 0:
+        print(f"   🛡️  SOFT_EXIT rejected — position is not in profit ({pnl_pct:.2f}%).")
+        action = "HOLD"
+        reason = f"[downgraded SOFT_EXIT → HOLD: position at a loss] " + reason
 
     print(f"\n🧠 RISK SENTINEL VERDICT: [{action}]")
     print(f"   Reason: {reason}")
