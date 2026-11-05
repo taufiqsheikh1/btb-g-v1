@@ -102,17 +102,24 @@ def _qty_for(price, margin, lev, min_qty, qty_step):
     return qty
 
 
-def _budget_pct(p, wallet):
-    pos_notional = float(p.get("size", 0)) * float(p.get("markPrice", 0))
-    open_notional = 0.0
+def _pending_notional(p):
+    """Notional already queued as extra layers (the base position excluded)."""
+    total = 0.0
     try:
         dcas, _ = exchange.get_open_orders(p["symbol"])
         for o in dcas:
-            open_notional += float(o.get("qty", 0)) * float(o.get("price", 0))
+            if o.get("side") == p.get("side"):
+                total += float(o.get("qty", 0)) * float(o.get("price", 0))
     except Exception:
         pass
-    total = pos_notional + open_notional
-    return (total / wallet * 100) if wallet > 0 else 0.0
+    return total
+
+
+def _budget_cap_usd(wallet):
+    """Ladder budget: a share of equity, but never less than three units —
+    the exchange minimum dominates on small accounts."""
+    margin, lev = _unit()
+    return max(MAX_BUDGET_PCT / 100 * wallet, 3 * max(MIN_ORDER_USD, margin * lev))
 
 
 def _dry_record(a, desc):
@@ -217,8 +224,10 @@ def cmd_look(_args):
             "funding": exchange.get_ticker(symbol).get("fundingRate"),
             "bid_ratio": round(bidv / (bidv + askv), 3) if (bidv + askv) else None,
         },
-        "budget": {"used_pct": round(_budget_pct(p, wallet["total_wallet_balance"]), 1),
-                   "cap_pct": MAX_BUDGET_PCT},
+        "budget": {
+            "pending_usd": round(_pending_notional(p), 2),
+            "cap_usd": round(_budget_cap_usd(wallet["total_wallet_balance"]), 2),
+        },
         "notes_tail": notes_tail,
         "dry_actions": a.get("dry_actions", [])[-8:],
     })
@@ -257,10 +266,10 @@ def cmd_add(args):
     qty = exchange._round_qty(qty, qty_step)
 
     wallet = exchange.get_wallet_balance_usdt()["total_wallet_balance"]
-    used = _budget_pct(p, wallet)
-    add_pct = qty * price / wallet * 100 if wallet else 0
-    if used + add_pct > MAX_BUDGET_PCT:
-        _json({"error": f"budget {used + add_pct:.1f}% > cap {MAX_BUDGET_PCT}%"}); sys.exit(1)
+    used = _pending_notional(p)
+    cap = _budget_cap_usd(wallet)
+    if used + qty * price > cap:
+        _json({"error": f"ladder budget {used + qty * price:.2f} > cap {cap:.2f} USDT"}); sys.exit(1)
 
     link = anchor_mod.next_link_id(a, "a")
     desc = f"add {qty} {side} @ {price} tp {tp}"

@@ -111,7 +111,8 @@ def _run_dsh(anchor, briefing):
 
     cmd = [getattr(config, "AGENT_DSH_BIN", "dsh"),
            "--profile", getattr(config, "AGENT_DSH_PROFILE", "headless"),
-           "--json", "--approval-policy", "never"]
+           "--json", "--approval-policy", "never",
+           "--permission-mode", "workspace-write", "--add-dir", AGENT_ACTIVE]
     if anchor.get("session_id"):
         cmd += ["--session-id", anchor["session_id"]]
     cmd += ["-"]
