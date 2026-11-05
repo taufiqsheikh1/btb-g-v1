@@ -208,7 +208,17 @@ Reply ONLY valid JSON:
   "thesis": "Full 3-4 sentence actionable thesis covering coin selection rationale, directional conviction, target structural level for TP, and current setup quality."
 }}"""
 
-    return ask_gemini_structured(prompt, temperature=0.1)
+    schema = {
+        "type": "OBJECT",
+        "properties": {
+            "symbol":     {"type": "STRING"},
+            "direction":  {"type": "STRING", "enum": ["LONG", "SHORT"]},
+            "why_chosen": {"type": "STRING"},
+            "thesis":     {"type": "STRING"},
+        },
+        "required": ["symbol", "direction", "why_chosen", "thesis"],
+    }
+    return ask_gemini_structured(prompt, schema=schema, temperature=0.1)
 
 
 # ── STEP 2: DEFINE SCALPING PARAMETERS ────────────────────────────────────────
@@ -219,8 +229,8 @@ def step2_define_params(coin, btc, snap, leverage, order_size_usd):
     credible structural TP level. Nothing else.
     All arithmetic (RoM, RR, price move %) is computed in Python after this call.
     """
-    symbol    = coin["symbol"]
-    direction = coin["direction"]
+    symbol    = coin.get("symbol", "?")
+    direction = coin.get("direction", "LONG")
     thesis    = coin.get("thesis", coin.get("why_chosen", "No thesis provided."))
     close     = snap["close"]
 
@@ -283,7 +293,17 @@ Reply ONLY valid JSON:
   "tp_logic": "Specific TP rationale referencing named structural level"
 }}"""
 
-    return ask_gemini_structured(prompt, temperature=0.1)
+    schema = {
+        "type": "OBJECT",
+        "properties": {
+            "symbol":     {"type": "STRING"},
+            "direction":  {"type": "STRING", "enum": ["LONG", "SHORT"]},
+            "why_chosen": {"type": "STRING"},
+            "thesis":     {"type": "STRING"},
+        },
+        "required": ["symbol", "direction", "why_chosen", "thesis"],
+    }
+    return ask_gemini_structured(prompt, schema=schema, temperature=0.1)
 
 
 # ── RESOLVE LEVERAGE + MARGIN (pure Python, runs between Step 1 and Step 2) ────
@@ -372,8 +392,8 @@ def run():
     print(f"\n🤖  Step 1: Choosing best candidate from {len(enriched)} coins …")
     try:
         trade_choice = step1_choose_trade(enriched, btc, allowed_direction)
-        symbol    = trade_choice.get("symbol", enriched[0]["symbol"])
-        direction = trade_choice.get("direction", "LONG")
+        symbol    = trade_choice.get("symbol") or enriched[0]["symbol"]
+        direction = trade_choice.get("direction") or "LONG"
         thesis    = trade_choice.get("thesis", trade_choice.get("why_chosen", ""))
     except Exception as e:
         print(f"    ⚠️  Gemini step 1 error: {e}. Defaulting to top screener coin.")
@@ -383,7 +403,9 @@ def run():
         trade_choice = {"symbol": symbol, "direction": direction,
                         "why_chosen": thesis, "thesis": thesis}
 
-    trade_choice["thesis"] = thesis
+    trade_choice["symbol"]    = symbol
+    trade_choice["direction"] = direction
+    trade_choice["thesis"]    = thesis
 
     # ── Hard direction enforcement (belt-and-suspenders after Gemini) ─────────
     if allowed_direction != "BOTH" and direction != allowed_direction:
