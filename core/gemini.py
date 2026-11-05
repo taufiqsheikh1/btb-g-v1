@@ -1,117 +1,114 @@
 """
-gemini.py — Shared Gemini API client.
+gemini.py — shared LLM client. OpenRouter / DeepSeek only.
 
-All modules that need to call Gemini import from here.
-Model name is read from config.GEMINI_MODEL (falls back to gemini-2.0-flash-lite).
+All modules that need a model import from here. The function names are kept
+from the Gemini era so call sites stay unchanged.
+
+Config:
+    OPENROUTER_API_KEY  required
+    LLM_MODEL           optional, defaults to DeepSeek V4.1 Flash (1017)
 
 Usage:
-    from gemini import ask_gemini, ask_gemini_structured
-
-    # Plain text response
-    text = ask_gemini("Your prompt here")
-
-    # Structured JSON response with schema enforcement
-    result = ask_gemini_structured("Your prompt", system="...", schema={...})
+    text = ask_gemini("Your prompt")
+    data = ask_gemini_structured("Your prompt", system="...", schema={...})
 """
 
 import json
+import re
 import time
+
 import requests
+
 import config
 
-# ── Model config ──────────────────────────────────────────────────────────────
-GEMINI_MODEL   = getattr(config, "GEMINI_MODEL", "gemini-2.0-flash-lite")
-GEMINI_API_KEY = getattr(config, "GEMINI_API_KEY", "")
-GEMINI_URL     = (
-    f"https://generativelanguage.googleapis.com/v1beta/models/"
-    f"{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
-)
+API_URL = "https://openrouter.ai/api/v1/chat/completions"
+API_KEY = getattr(config, "OPENROUTER_API_KEY", "")
+MODEL = getattr(config, "LLM_MODEL", "deepseek/deepseek-v4.1-flash-1017")
 
-if not GEMINI_API_KEY:
-    raise ValueError("GEMINI_API_KEY is not set in config.py")
+if not API_KEY:
+    raise ValueError("OPENROUTER_API_KEY is not set in config.py")
+
+HEADERS = {
+    "Authorization": f"Bearer {API_KEY}",
+    "Content-Type": "application/json",
+    "HTTP-Referer": "https://github.com/taufiqsheikh1/btb-g-v1",
+    "X-Title": "BTB-G",
+}
+
+_FENCE = re.compile(r"```(?:json)?\s*(.*?)```", re.S)
 
 
-# ── Internal POST ─────────────────────────────────────────────────────────────
-
-def _post(payload, retries=5):
-    """
-    Raw POST to Gemini with exponential backoff.
-    Returns the response text string on success.
-    Raises RuntimeError after all retries are exhausted.
-    """
-    delays = [1, 2, 4, 8, 16]
+def _post(payload, retries=4):
+    delays = [1, 2, 4, 8]
+    last = None
     for attempt in range(retries):
         try:
-            r = requests.post(GEMINI_URL, json=payload, timeout=30)
+            r = requests.post(API_URL, headers=HEADERS, json=payload, timeout=60)
             if r.status_code == 200:
                 data = r.json()
-                candidates = data.get("candidates", [])
-                if not candidates:
-                    block = data.get("promptFeedback", {}).get("blockReason", "unknown")
-                    raise RuntimeError(f"Gemini returned no candidates — blocked: {block}")
-                return candidates[0]["content"]["parts"][0]["text"].strip()
-            elif r.status_code == 429:
-                wait = delays[min(attempt, len(delays) - 1)]
-                print(f"  ⚠️  Gemini rate limit (429). Retrying in {wait}s …")
-            else:
-                try:
-                    err = r.json().get("error", {}).get("message", r.text[:300])
-                except Exception:
-                    err = r.text[:300]
-                print(f"  ⚠️  Gemini HTTP {r.status_code}: {err}")
+                choices = data.get("choices") or []
+                if not choices:
+                    raise RuntimeError(f"empty completion: {str(data)[:300]}")
+                return choices[0]["message"].get("content") or ""
+            last = f"HTTP {r.status_code}: {r.text[:300]}"
+            if r.status_code in (400, 401, 402, 403, 404):
+                raise RuntimeError(last)
         except RuntimeError:
             raise
         except Exception as e:
-            print(f"  ⚠️  Gemini attempt {attempt + 1} exception: {e}")
-
+            last = str(e)
         if attempt < retries - 1:
             time.sleep(delays[min(attempt, len(delays) - 1)])
+    raise RuntimeError(f"LLM request failed: {last}")
 
-    raise RuntimeError(f"Gemini unresponsive after {retries} retries.")
 
-
-# ── Public API ────────────────────────────────────────────────────────────────
-
-def ask_gemini(prompt, system=None, temperature=0.2, retries=3):
-    """
-    Send a plain-text prompt, get a plain-text response.
-    Optionally supply a system instruction.
-    """
-    payload = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": temperature},
-    }
+def _messages(prompt, system):
+    msgs = []
     if system:
-        payload["systemInstruction"] = {"parts": [{"text": system}]}
-    return _post(payload, retries=retries)
+        msgs.append({"role": "system", "content": system})
+    msgs.append({"role": "user", "content": prompt})
+    return msgs
 
 
-def ask_gemini_structured(prompt, system=None, schema=None, temperature=0.2, retries=5):
-    """
-    Send a prompt and request a structured JSON response.
-    Parses and returns the JSON as a Python dict.
-    Falls back to manual JSON extraction if schema enforcement isn't used.
-    """
-    gen_config = {"temperature": temperature}
-    if schema:
-        gen_config["responseMimeType"] = "application/json"
-        gen_config["responseSchema"]   = schema
+def ask_gemini(prompt, system=None, temperature=0.2, max_tokens=1200):
+    return _post({
+        "model": MODEL,
+        "messages": _messages(prompt, system),
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    })
 
+
+def _extract_json(text):
+    fence = _FENCE.search(text)
+    if fence:
+        text = fence.group(1)
+    start, end = text.find("{"), text.rfind("}")
+    if start == -1 or end <= start:
+        raise ValueError(f"no JSON object in reply: {text[:300]}")
+    return json.loads(text[start:end + 1])
+
+
+def ask_gemini_structured(prompt, system=None, schema=None, temperature=0.1,
+                          max_tokens=1500):
+    if schema is not None:
+        prompt = (
+            prompt
+            + "\n\nReply ONLY with a JSON object matching this schema:\n"
+            + json.dumps(schema)
+        )
     payload = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": gen_config,
+        "model": MODEL,
+        "messages": _messages(prompt, system),
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "response_format": {"type": "json_object"},
     }
-    if system:
-        payload["systemInstruction"] = {"parts": [{"text": system}]}
+    text = _post(payload)
 
-    text = _post(payload, retries=retries)
-
-    # Strip markdown fences if present (plain ask_gemini callers sometimes get them)
-    clean = text.strip()
-    if "```" in clean:
-        clean = clean.split("```")[1]
-        if clean.startswith("json"):
-            clean = clean[4:]
-        clean = clean.strip()
-
-    return json.loads(clean)
+    try:
+        return _extract_json(text)
+    except Exception:
+        retry = dict(payload)
+        retry.pop("response_format", None)
+        return _extract_json(_post(retry))
