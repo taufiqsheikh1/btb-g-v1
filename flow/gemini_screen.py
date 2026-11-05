@@ -296,12 +296,14 @@ Reply ONLY valid JSON:
     schema = {
         "type": "OBJECT",
         "properties": {
-            "symbol":     {"type": "STRING"},
-            "direction":  {"type": "STRING", "enum": ["LONG", "SHORT"]},
-            "why_chosen": {"type": "STRING"},
-            "thesis":     {"type": "STRING"},
+            "entry":       {"type": "NUMBER"},
+            "tp":          {"type": "NUMBER"},
+            "sl":          {"type": "NUMBER"},
+            "confidence":  {"type": "INTEGER"},
+            "entry_logic": {"type": "STRING"},
+            "tp_logic":    {"type": "STRING"},
         },
-        "required": ["symbol", "direction", "why_chosen", "thesis"],
+        "required": ["entry", "tp", "confidence", "entry_logic", "tp_logic"],
     }
     return ask_gemini_structured(prompt, schema=schema, temperature=0.1)
 
