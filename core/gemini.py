@@ -39,6 +39,8 @@ _FENCE = re.compile(r"```(?:json)?\s*(.*?)```", re.S)
 
 
 def _post(payload, retries=4):
+    """POST once, retrying transient errors. Doubles the budget if reasoning
+    consumed the whole completion and left no content."""
     delays = [1, 2, 4, 8]
     last = None
     for attempt in range(retries):
@@ -49,10 +51,20 @@ def _post(payload, retries=4):
                 choices = data.get("choices") or []
                 if not choices:
                     raise RuntimeError(f"empty completion: {str(data)[:300]}")
-                return choices[0]["message"].get("content") or ""
-            last = f"HTTP {r.status_code}: {r.text[:300]}"
-            if r.status_code in (400, 401, 402, 403, 404):
-                raise RuntimeError(last)
+                choice = choices[0]
+                content = choice["message"].get("content")
+                if content:
+                    return content
+                if choice.get("finish_reason") == "length":
+                    cap = int(payload.get("max_tokens") or 0)
+                    payload = dict(payload, max_tokens=min(max(cap * 2, 800), 8000))
+                    last = "reasoning used the whole completion budget"
+                else:
+                    return ""
+            else:
+                last = f"HTTP {r.status_code}: {r.text[:300]}"
+                if r.status_code in (400, 401, 402, 403, 404):
+                    raise RuntimeError(last)
         except RuntimeError:
             raise
         except Exception as e:
@@ -70,12 +82,13 @@ def _messages(prompt, system):
     return msgs
 
 
-def ask_gemini(prompt, system=None, temperature=0.2, max_tokens=1200):
+def ask_gemini(prompt, system=None, temperature=0.2, max_tokens=2000):
     return _post({
         "model": MODEL,
         "messages": _messages(prompt, system),
         "temperature": temperature,
         "max_tokens": max_tokens,
+        "reasoning": {"effort": "low"},
     })
 
 
@@ -90,7 +103,7 @@ def _extract_json(text):
 
 
 def ask_gemini_structured(prompt, system=None, schema=None, temperature=0.1,
-                          max_tokens=1500):
+                          max_tokens=3000):
     if schema is not None:
         prompt = (
             prompt
@@ -102,6 +115,7 @@ def ask_gemini_structured(prompt, system=None, schema=None, temperature=0.1,
         "messages": _messages(prompt, system),
         "temperature": temperature,
         "max_tokens": max_tokens,
+        "reasoning": {"effort": "low"},
         "response_format": {"type": "json_object"},
     }
     text = _post(payload)
