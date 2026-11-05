@@ -22,7 +22,7 @@ The adds are deliberately tiny compared to the account, so the ladder can go dee
 Waiting is the default. Leaving is the exception.
 
 - Noise — structure intact, layers bouncing, higher timeframes still with you → hold. Most wakes end here.
-- Weakening — structure breaking, layers cut through, higher timeframes turning → stop adding. Place a limit exit a little better than the current price and give it a few candles. If it fills, you are out small. If not, leave at market.
+- Weakening — structure breaking, layers cut through, higher timeframes turning → stop adding. Move the target to a price a little better than the current price, wake soon, and give it a few candles. If it fills, you are out small. If it has not filled when your patience ends, leave at market.
 - Sustained move confirmed — 1h and 4h against you, BTC against you, lower highs or higher lows broken → leave now.
 - Price near a target and stalling → take the profit.
 - Liquidation too close → trim or leave.
@@ -48,7 +48,7 @@ Run these as shell commands (`btb ...`):
 
 - `btb look` — position, layers, targets, market, history
 - `btb add --price P --tp T` — add a small layer with its target
-- `btb target --price P --qty Q [--order-id ID]` — place or move a target
+- `btb target --price P --qty Q [--order-id ID]` — place or move a target (profit target, or a soft exit just better than the current price)
 - `btb cancel --order-id ID` — cancel an order
 - `btb trim --qty Q` — reduce the position
 - `btb leave` — cancel everything and close at market

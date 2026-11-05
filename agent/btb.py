@@ -290,7 +290,7 @@ def cmd_target(args):
     a = _anchor_for(p)
     symbol = p["symbol"]
     side = p["side"]
-    entry = float(p.get("avgPrice") or 0)
+    mark = float(p.get("markPrice") or 0)
     f = exchange.get_instrument_info(symbol)
     tick, qty_step = f["tick_size"], f["qty_step"]
     atr = indicators.calc_atr(exchange.get_klines(symbol, "15", limit=60))
@@ -298,10 +298,13 @@ def cmd_target(args):
     qty = exchange._round_qty(float(args.qty), qty_step)
     close_side = "Sell" if side == "Buy" else "Buy"
 
-    if side == "Buy" and price < entry + atr * MIN_TP_ATR:
-        _json({"error": "target must be >= 0.3 ATR above entry"}); sys.exit(1)
-    if side == "Sell" and price > entry - atr * MIN_TP_ATR:
-        _json({"error": "target must be <= 0.3 ATR below entry"}); sys.exit(1)
+    # A target only has to be better than the current price — that covers both
+    # profit targets and soft exits taken at a small loss.
+    buf = max(atr * 0.15, tick)
+    if side == "Buy" and price < mark + buf:
+        _json({"error": f"target must be >= {buf:.6g} above mark {mark}"}); sys.exit(1)
+    if side == "Sell" and price > mark - buf:
+        _json({"error": f"target must be <= {buf:.6g} below mark {mark}"}); sys.exit(1)
 
     desc = f"target {qty} @ {price}" + (f" (move {args.order_id})" if args.order_id else "")
     if DRY:
