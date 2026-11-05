@@ -262,8 +262,12 @@ def cmd_add(args):
             _json({"error": "target must be below the layer and >= 0.3 ATR away"}); sys.exit(1)
 
     margin, lev = _unit()
-    qty = float(args.qty) if args.qty else _qty_for(price, margin, lev, min_qty, qty_step)
+    floor_qty = _qty_for(price, margin, lev, min_qty, qty_step)
+    qty = max(float(args.qty), floor_qty) if args.qty else floor_qty
     qty = exchange._round_qty(qty, qty_step)
+    if qty * price < 5.0:
+        floor_qty = _qty_for(price, margin, lev, min_qty, qty_step)
+        qty = max(qty, floor_qty)
 
     wallet = exchange.get_wallet_balance_usdt()["total_wallet_balance"]
     used = _pending_notional(p)
