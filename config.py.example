@@ -23,3 +23,18 @@ TP_ORDER_TYPE  = "Limit"
 
 # Weekend trading — False = no NEW trades Sat/Sun UTC (PM still manages open trades)
 WEEKEND_TRADING_ENABLED = False
+
+# ── Position manager agent (dsh) ─────────────────────────────────────────────
+# True = the dsh manager owns open positions. The old PM stays as fallback.
+AGENT_ENABLED = False
+# True = the manager looks and reasons but places no orders (dry run).
+AGENT_DRY_RUN = True
+# Wake bounds in minutes (the manager chooses within these).
+AGENT_WAKE_MIN = 5
+AGENT_WAKE_MAX = 60
+# Hard ladder budget: total notional (position + pending layers) as % of equity.
+AGENT_MAX_ADD_BUDGET_PCT = 15.0
+# dsh binary.
+AGENT_DSH_BIN = "dsh"
+# dsh profile to boot.
+AGENT_DSH_PROFILE = "headless"

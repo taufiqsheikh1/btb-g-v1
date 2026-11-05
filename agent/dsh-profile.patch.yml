@@ -1,0 +1,22 @@
+# dsh profile patch for the position manager.
+# Copy into $DSH_HOME/profiles/<profile>/cordis.patch.yml.
+# Provider: OpenRouter, DeepSeek V4.1 Flash only.
+
+- id: llm-pi-ai
+  config:
+    providers:
+      openrouter:
+        displayName: OpenRouter
+        apiKeyEnv: OPENROUTER_API_KEY
+        api: openai-completions
+        baseURL: https://openrouter.ai/api/v1
+        models:
+          - id: deepseek/deepseek-v4.1-flash-1017
+            name: DeepSeek V4.1 Flash 1017
+            contextWindow: 200000
+            maxTokens: 16000
+
+- id: agent-default-model
+  config:
+    provider: openrouter
+    model: deepseek/deepseek-v4.1-flash-1017
