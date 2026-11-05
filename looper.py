@@ -155,24 +155,16 @@ def main():
         try:
             active = exchange.has_active_position()
 
-            if active and getattr(config, "AGENT_ENABLED", False):
+            # Always let the agent look: it archives a closed position and
+            # wakes only when its own timer says so.
+            if getattr(config, "AGENT_ENABLED", False):
                 agent_runner.tick()
-                last_pm_time = time.time()
-            elif active:
-                elapsed_since_pm = time.time() - last_pm_time
-                if elapsed_since_pm >= PM_INTERVAL_SECONDS - PM_TOLERANCE_SECONDS:
-                    run_pm()
-                    last_pm_time = time.time()
-                else:
-                    remaining = PM_INTERVAL_SECONDS - elapsed_since_pm
-                    print(f"    ⏸️   Position held — PM not due yet "
-                          f"({remaining:.0f}s until next PM run).")
-            else:
+
+            if not active:
                 weekend_off = not getattr(config, "WEEKEND_TRADING_ENABLED", False)
                 if weekend_off and is_weekend_utc():
                     # Weekend hibernation: sweep stale orders, verify clean, sleep till Monday.
                     # Safe because with zero live orders no position can open while asleep.
-                    # PM stays out of it — there is nothing to manage.
                     print(f"    😴  Weekend pause + flat — sweeping stale orders, then hibernating.")
                     exchange.cancel_all_open_orders()
                     remaining = exchange.count_open_orders()
@@ -194,10 +186,18 @@ def main():
                     else:
                         # Flat-state sweep first: any live order is stale (SGSO outcome
                         # independent — sweep runs whether a new entry follows or not).
-                        # Fresh entries placed below get a full ~10-min fill window.
                         print(f"    ✅  No active positions — sweeping stale orders, then running SGSO.")
                         exchange.cancel_all_open_orders()
                         run_sgso()
+            elif not getattr(config, "AGENT_ENABLED", False):
+                elapsed_since_pm = time.time() - last_pm_time
+                if elapsed_since_pm >= PM_INTERVAL_SECONDS - PM_TOLERANCE_SECONDS:
+                    run_pm()
+                    last_pm_time = time.time()
+                else:
+                    remaining = PM_INTERVAL_SECONDS - elapsed_since_pm
+                    print(f"    ⏸️   Position held — PM not due yet "
+                          f"({remaining:.0f}s until next PM run).")
 
         except Exception as e:
             print(f"  ❌  Position check failed: {e}")
