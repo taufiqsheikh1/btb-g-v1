@@ -233,6 +233,8 @@ def step2_define_params(coin, btc, snap, leverage, order_size_usd):
     direction = coin.get("direction", "LONG")
     thesis    = coin.get("thesis", coin.get("why_chosen", "No thesis provided."))
     close     = snap["close"]
+    min_tp_dist = round((snap.get("atr_15m") or close * 0.005) * MIN_RR, 8)
+    min_tp_pct  = round(min_tp_dist / close * 100, 3) if close else 0
 
     candles_str = "\n".join([
         f"  O:{c['open']} H:{c['high']} L:{c['low']} C:{c['close']} V:{round(c['volume'])}"
@@ -277,6 +279,7 @@ YOUR TASK — two structural judgments only:
    - SHORT: nearest support from swing lows, candle lows, or BB lower.
    - Pick the level price is most likely to reach and stall at — not the furthest.
    - TP must be strictly above entry for LONG, strictly below for SHORT.
+   - MINIMUM TP DISTANCE: {min_tp_dist} ({min_tp_pct}% of price). A closer TP is rejected.
 3. CONFIDENCE: 0–100 based on indicator alignment, candle momentum, VWAP/BB position, swing level clarity.
    - Below 60 = weak setup.
    - Reference specific data points: e.g. "RSI at 34 recovering, TP at swing high {swing_high_ref}".
