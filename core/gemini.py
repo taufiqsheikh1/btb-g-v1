@@ -15,11 +15,23 @@ Usage:
 
 import json
 import re
+import socket
 import time
 
 import requests
 
 import config
+
+# The VPS has no IPv6 route; requests otherwise waits on the dead AAAA record
+# before falling back to IPv4.
+_gai = socket.getaddrinfo
+
+
+def _gai_ipv4(host, port, family=0, type=0, proto=0, flags=0):
+    return _gai(host, port, socket.AF_INET, type, proto, flags)
+
+
+socket.getaddrinfo = _gai_ipv4
 
 API_URL = "https://openrouter.ai/api/v1/chat/completions"
 API_KEY = getattr(config, "OPENROUTER_API_KEY", "")
