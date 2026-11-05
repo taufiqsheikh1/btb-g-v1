@@ -48,6 +48,9 @@ MIN_ADX_1H              = 15
 TOP_N                   = 5
 SKIP_LOG                = GATE_SKIP_LOG
 
+# Contracts that need a one-time terms agreement before they can be traded.
+SYMBOL_BLOCKLIST = {"CLUSDT", "BZUSDT"}
+
 # ─────────────────────────────────────────────────────────────────────────────
 
 
@@ -188,6 +191,8 @@ def ticker_prefilter(tickers):
     for t in tickers:
         symbol = t.get("symbol", "")
         if not symbol.endswith("USDT"):
+            continue
+        if symbol in SYMBOL_BLOCKLIST:
             continue
 
         # ── Hard cuts ────────────────────────────────────────────────────────
