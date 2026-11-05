@@ -28,7 +28,7 @@ WORK = os.path.join(AGENT_ACTIVE, "work")
 PROMPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prompt.md")
 MAX_WAKE_SECONDS = 15 * 60
 
-_SESSION_RE = re.compile(r'"session[_-]?id"\s*:\s*"([^"]+)"')
+_SESSION_RE = re.compile(r'"session[_-]?[iI]d"\s*:\s*"([^"]+)"')
 
 
 def _log(msg):
