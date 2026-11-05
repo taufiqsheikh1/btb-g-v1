@@ -244,6 +244,46 @@ def get_open_orders(symbol):
     return dca_orders, tp_orders
 
 
+def get_closed_pnl_page(limit=100, cursor=None):
+    """One page of closed PnL records. Bybit retains ~7 days."""
+    kw = {"category": "linear", "limit": limit}
+    if cursor:
+        kw["cursor"] = cursor
+    r = _session.get_closed_pnl(**kw)
+    res = r.get("result", {})
+    return res.get("list", []), res.get("nextPageCursor")
+
+
+def get_executions(symbol, start_ms=None, end_ms=None, limit=100, cursor=None):
+    """One page of execution (fill) records for a symbol."""
+    kw = {"category": "linear", "symbol": symbol, "limit": limit}
+    if start_ms:
+        kw["startTime"] = start_ms
+    if end_ms:
+        kw["endTime"] = end_ms
+    if cursor:
+        kw["cursor"] = cursor
+    r = _session.get_executions(**kw)
+    res = r.get("result", {})
+    return res.get("list", []), res.get("nextPageCursor")
+
+
+def get_kline_range(symbol, interval, start_ms, end_ms, limit=200):
+    """Candles for an explicit time window (max 200 per Bybit page)."""
+    r = requests.get(f"{BASE_URL}/v5/market/kline", params={
+        "category": "linear", "symbol": symbol,
+        "interval": interval, "start": start_ms, "end": end_ms, "limit": limit,
+    }, timeout=10)
+    r.raise_for_status()
+    data = r.json()
+    if data.get("retCode", 0) != 0:
+        raise ValueError(f"Bybit error {data.get('retCode')}: {data.get('retMsg')}")
+    rows = reversed(data["result"]["list"])
+    return [{"time": int(x[0]), "open": float(x[1]), "high": float(x[2]),
+             "low": float(x[3]), "close": float(x[4]), "volume": float(x[5])}
+            for x in rows]
+
+
 def detect_position_mode(symbol, direction):
     """
     Returns positionIdx based on whether the account is in Hedge or One-Way mode.
@@ -438,7 +478,7 @@ def calc_qty(entry_price, leverage, order_size_usd, min_qty, qty_step):
 # BUSINESS-LEVEL PLACEMENT FUNCTIONS
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def place_entry_order(symbol, direction, entry, tp, qty, qty_step, position_idx):
+def place_entry_order(symbol, direction, entry, tp, qty, qty_step, position_idx, link_id=None):
     """
     Places the initial entry limit order with an attached partial TP.
     TP order type is controlled by TP_ORDER_TYPE in config.
@@ -446,6 +486,7 @@ def place_entry_order(symbol, direction, entry, tp, qty, qty_step, position_idx)
     """
     side     = "Buy" if direction == "LONG" else "Sell"
     qty_str  = _format_qty(qty, qty_step)
+    link_params = {"orderLinkId": link_id} if link_id else {}
 
     tp_params = {}
     if tp and tp > 0:
@@ -474,17 +515,19 @@ def place_entry_order(symbol, direction, entry, tp, qty, qty_step, position_idx)
         price=str(entry),
         timeInForce="GTC",
         positionIdx=position_idx,
+        **link_params,
         **tp_params,
     )
 
 
-def place_dca_order(symbol, side, position_idx, dca_price, tp_price, dca_qty, qty_step):
+def place_dca_order(symbol, side, position_idx, dca_price, tp_price, dca_qty, qty_step, link_id=None):
     """
     Places a DCA safety limit entry order with an embedded partial TP.
     TP order type is controlled by TP_ORDER_TYPE in config.
     Returns the raw Bybit API result dict.
     """
     qty_str = _format_qty(dca_qty, qty_step)
+    link_params = {"orderLinkId": link_id} if link_id else {}
 
     if TP_ORDER_TYPE == "Market":
         tp_params = {
@@ -511,17 +554,19 @@ def place_dca_order(symbol, side, position_idx, dca_price, tp_price, dca_qty, qt
         price=str(dca_price),
         positionIdx=position_idx,
         timeInForce="GTC",
+        **link_params,
         **tp_params,
     )
 
 
-def place_tp_order(symbol, tp_close_side, position_idx, p_price, p_qty, qty_step):
+def place_tp_order(symbol, tp_close_side, position_idx, p_price, p_qty, qty_step, link_id=None):
     """
     Places a standalone reduceOnly TP close order.
     TP order type is controlled by TP_ORDER_TYPE in config.
     Returns the raw Bybit API result dict.
     """
     qty_str = _format_qty(p_qty, qty_step)
+    link_params = {"orderLinkId": link_id} if link_id else {}
 
     return _session.place_order(
         category="linear",
@@ -533,15 +578,17 @@ def place_tp_order(symbol, tp_close_side, position_idx, p_price, p_qty, qty_step
         positionIdx=position_idx,
         reduceOnly=True,
         timeInForce="GTC" if TP_ORDER_TYPE == "Limit" else "IOC",
+        **link_params,
     )
 
 
-def place_market_close(symbol, close_side, position_idx, size):
+def place_market_close(symbol, close_side, position_idx, size, link_id=None):
     """
     Places an emergency market close order for the full position size.
     Always market — this is never toggled.
     Returns the raw Bybit API result dict.
     """
+    link_params = {"orderLinkId": link_id} if link_id else {}
     return _session.place_order(
         category="linear",
         symbol=symbol,
@@ -550,4 +597,5 @@ def place_market_close(symbol, close_side, position_idx, size):
         qty=str(size),
         positionIdx=position_idx,
         reduceOnly=True,
+        **link_params,
     )
