@@ -117,7 +117,8 @@ def _run_dsh(anchor, briefing):
     cmd += ["-"]
 
     env = dict(os.environ)
-    env.setdefault("DSH_HOME", os.path.join(os.path.dirname(AGENT_ACTIVE), "dsh-home"))
+    env.setdefault("DSH_HOME", getattr(config, "AGENT_DSH_HOME",
+                                        os.path.join(os.path.dirname(AGENT_ACTIVE), "dsh-home")))
 
     _log(f"wake {anchor['wake']} start session={anchor.get('session_id')}")
     try:

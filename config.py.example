@@ -38,3 +38,5 @@ AGENT_MAX_ADD_BUDGET_PCT = 15.0
 AGENT_DSH_BIN = "dsh"
 # dsh profile to boot.
 AGENT_DSH_PROFILE = "headless"
+# Harness home (profiles + credentials + sessions).
+AGENT_DSH_HOME = "/opt/btb-agent"
