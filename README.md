@@ -106,6 +106,14 @@ screener.py  →  [screener_output.json]
 
 Each step is file-decoupled. Any step can be run standalone for testing without affecting the others.
 
+### Position manager agent (`dsh-agent` branch)
+
+When `AGENT_ENABLED` is on, open positions are owned by a dsh agent instead of
+`flow/pm.py`. Entry and sizing are unchanged. The agent keeps one thread per
+trade, an anchor file for structure, and wakes itself every 5–60 minutes. It
+places and moves take-profits, trims, or leaves at market through the
+validated `agent/btb.py` commands. See [`agent/README.md`](agent/README.md).
+
 ---
 
 ## Setup

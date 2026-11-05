@@ -29,6 +29,7 @@ from datetime import datetime, timedelta, timezone
 import config
 from core import exchange, screener
 from flow import gemini_screen, order, pm
+from agent import runner as agent_runner
 
 # ── Config ────────────────────────────────────────────────────────────────────
 CHECK_INTERVAL_SECONDS = 5 * 60    # position check + SGSO cadence
@@ -154,7 +155,10 @@ def main():
         try:
             active = exchange.has_active_position()
 
-            if active:
+            if active and getattr(config, "AGENT_ENABLED", False):
+                agent_runner.tick()
+                last_pm_time = time.time()
+            elif active:
                 elapsed_since_pm = time.time() - last_pm_time
                 if elapsed_since_pm >= PM_INTERVAL_SECONDS - PM_TOLERANCE_SECONDS:
                     run_pm()
