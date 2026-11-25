@@ -13,3 +13,8 @@ gate_skip_log.csv
 __pycache__/
 **/__init__.py
 logs/
+
+# Local runtime and backups
+venv/
+backups/
+.env
